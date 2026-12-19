@@ -310,7 +310,9 @@ func indexHTML(here string) []byte {
 	if err != nil {
 		return []byte("Hello world!")
 	}
-	os.WriteFile(filepath.Join(here, "index.html"), data, 0644)
+	if coreName == "servws" || !disableWeb() {
+		os.WriteFile(filepath.Join(here, "index.html"), data, 0644)
+	}
 	return data
 }
 func parsePort(v string) (int, bool) {
