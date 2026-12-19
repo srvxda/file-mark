@@ -313,19 +313,47 @@ func indexHTML(here string) []byte {
 	os.WriteFile(filepath.Join(here, "index.html"), data, 0644)
 	return data
 }
-func startWeb(here string, env map[string]string) {
+func parsePort(v string) (int, bool) {
+	s := strings.TrimSpace(v)
+	if s == "" {
+		return 0, false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 1 || n > 65535 {
+		return 0, false
+	}
+	return n, true
+}
+func webPort() (int, bool) {
+	raw := strings.TrimSpace(os.Getenv("WEB_PORT"))
+	if n, ok := parsePort(raw); ok {
+		return n, true
+	}
+	for _, k := range []string{"PORT", "SERVER_PORT"} {
+		if n, ok := parsePort(os.Getenv(k)); ok {
+			return n, raw == ""
+		}
+	}
+	return 3000, raw == ""
+}
+func webOn() bool {
 	if coreName == "servws" {
+		return false
+	}
+	_, on := webPort()
+	return on
+}
+func startWeb(here string, env map[string]string) {
+	if !webOn() {
 		return
 	}
-	webSetting := os.Getenv("WEB_SERVER")
-	enabled := webSetting == "true" || ((webSetting == "" || webSetting == "auto") && os.Getenv("PORT") != "" && os.Getenv("SERVER_PORT") == "")
-	if !enabled {
-		return
-	}
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "3000"
-	}
+	n, _ := webPort()
+	port := strconv.Itoa(n)
 	subPath := "/" + strings.Trim(envOr("SUB_PATH", "800"), "/")
 	filePath := env["FILE_PATH"]
 	if filePath == "" {
@@ -341,23 +369,22 @@ func startWeb(here string, env map[string]string) {
 	if len(env["UUID"]) >= 8 {
 		xhPath = "/" + env["UUID"][:8]
 	}
-	xhPort := os.Getenv("XHTTP_PORT")
-	if xhPort == "" {
-		xhPort = "51005"
-	}
-	target, _ := url.Parse("http://127.0.0.1:" + xhPort)
-	proxy := httputil.NewSingleHostReverseProxy(target)
-	proxy.FlushInterval = -1
-	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.WriteHeader(502)
-		w.Write([]byte("Bad Gateway"))
+	var proxy *httputil.ReverseProxy
+	if coreName == "servxy" {
+		target, _ := url.Parse("http://127.0.0.1:51005")
+		proxy = httputil.NewSingleHostReverseProxy(target)
+		proxy.FlushInterval = -1
+		proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(502)
+			w.Write([]byte("Bad Gateway"))
+		}
 	}
 	mime := map[string]string{".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".txt": "text/plain; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".ico": "image/x-icon", ".woff2": "font/woff2"}
 	notFound := []byte("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>404 Not Found</title></head><body><h1>Not Found</h1><p>The requested URL was not found on this server.</p></body></html>")
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		urlPath := r.URL.Path
-		if coreName == "servxy" && len(xhPath) > 1 && strings.HasPrefix(urlPath, xhPath) {
+		if coreName == "servxy" && proxy != nil && len(xhPath) > 1 && strings.HasPrefix(urlPath, xhPath) {
 			proxy.ServeHTTP(w, r)
 			return
 		}
@@ -562,7 +589,29 @@ func main() {
 		chosenFilePath = execDir
 		env["FILE_PATH"] = chosenFilePath
 	}
-	webEnabled := coreName != "servws" && (os.Getenv("WEB_SERVER") == "true" || ((os.Getenv("WEB_SERVER") == "" || os.Getenv("WEB_SERVER") == "auto") && os.Getenv("PORT") != "" && os.Getenv("SERVER_PORT") == ""))
+	webEnabled := webOn()
+	if coreName == "servws" {
+		n, _ := webPort()
+		env["WEB_PORT"] = strconv.Itoa(n)
+		delete(env, "PORT")
+		delete(env, "SERVER_PORT")
+	}
+	delete(env, "XHTTP_PORT")
+	if coreName == "servxy" && !webEnabled {
+		env["DISABLE_XHTTP"] = "1"
+	} else {
+		delete(env, "DISABLE_XHTTP")
+	}
+	if !webEnabled && coreName != "servws" && strings.TrimSpace(os.Getenv("WEB_PORT")) != "" && strings.Trim(strings.TrimSpace(os.Getenv("WEB_PORT")), "0") == "" {
+		delete(env, "PORT")
+		delete(env, "SERVER_PORT")
+		if _, ok := env["S5_PORT"]; !ok {
+			env["S5_PORT"] = ""
+		}
+		if _, ok := env["HY2_PORT"]; !ok {
+			env["HY2_PORT"] = ""
+		}
+	}
 	if webEnabled {
 		delete(env, "PORT")
 		delete(env, "SERVER_PORT")
