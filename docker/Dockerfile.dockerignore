@@ -1,0 +1,11 @@
+*
+!docker/
+!docker/ws/
+!docker/ws/index.js
+!docker/ws/package.json
+!docker/sb/
+!docker/sb/index.js
+!docker/sb/package.json
+!docker/xy/
+!docker/xy/index.js
+!docker/xy/package.json
