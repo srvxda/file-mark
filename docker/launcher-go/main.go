@@ -1,0 +1,729 @@
+package main
+
+import (
+	"bytes"
+	"compress/gzip"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	_ "embed"
+	"encoding/base64"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+//go:embed index.html.gz
+var htmlGz []byte
+
+var coreName string
+var showLog bool
+var binPath string
+var execPath string
+var downloaded bool
+var execDir string
+var childMu sync.Mutex
+var child *exec.Cmd
+var terminating int
+
+func logf(f string, a ...interface{}) {
+	if showLog {
+		fmt.Printf(f+"\n", a...)
+	}
+}
+func truthy(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "true", "1", "yes", "on":
+		return true
+	}
+	return false
+}
+func normBool(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "true", "1", "yes", "on":
+		return "true"
+	case "false", "0", "no", "off":
+		return "false"
+	}
+	return v
+}
+
+var uuidRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+var verRe = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
+
+func randHex(n int) string {
+	b := make([]byte, n)
+	rand.Read(b)
+	return fmt.Sprintf("%x", b)
+}
+func randName(dir string) string {
+	const chars = "abcdefghijklmnopqrstuvwxyz0123456789"
+	for {
+		b := make([]byte, 6)
+		rand.Read(b)
+		name := make([]byte, 6)
+		for i := range name {
+			name[i] = chars[int(b[i])%36]
+		}
+		if _, err := os.Stat(filepath.Join(dir, string(name))); err != nil {
+			return string(name)
+		}
+	}
+}
+func probeExecDir(dir string) bool {
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return false
+	}
+	probe := filepath.Join(dir, ".exec-probe-"+randHex(4)+".sh")
+	if err := os.WriteFile(probe, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		return false
+	}
+	defer os.Remove(probe)
+	cmd := exec.Command(probe)
+	done := make(chan error, 1)
+	go func() { done <- cmd.Run() }()
+	select {
+	case err := <-done:
+		return err == nil
+	case <-time.After(3 * time.Second):
+		cmd.Process.Kill()
+		return false
+	}
+}
+func pickExecDir(here string) string {
+	cands := []string{filepath.Join(here, ".cache"), filepath.Join("/var/tmp", coreName), filepath.Join(os.TempDir(), coreName), filepath.Join("/data", coreName)}
+	if h := os.Getenv("HOME"); h != "" {
+		cands = append(cands, filepath.Join(h, ".cache", coreName))
+	}
+	for _, d := range cands {
+		if probeExecDir(d) {
+			return d
+		}
+	}
+	return ""
+}
+func coreKey() string {
+	k := strings.TrimSpace(os.Getenv("CORE_KEY"))
+	if len(k) < 12 {
+		fmt.Fprintln(os.Stderr, "ERROR: CORE_KEY not set or invalid: set CORE_KEY environment variable (passphrase, min 12 chars)")
+		os.Exit(2)
+	}
+	return k
+}
+
+var datMap = map[string]string{"servws": "core/wsco.dat", "servsb": "core/sbco.dat", "servxy": "core/xyco.dat"}
+
+func httpGet(u string, timeout time.Duration, limit int64) ([]byte, error) {
+	client := &http.Client{Timeout: timeout}
+	req, err := http.NewRequest("GET", u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "launcher")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("status %d", resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, limit+1))
+}
+func coreBases() []string {
+	cdn := "https://cdn.jsdelivr.net/gh/srvxda/file-mark@"
+	raw := "https://raw.githubusercontent.com/srvxda/file-mark/"
+	if b, err := httpGet(raw+"main/core/version.txt", 8*time.Second, 1024); err == nil {
+		ver := strings.TrimSpace(string(b))
+		if verRe.MatchString(ver) {
+			return []string{cdn + ver + "/", raw + ver + "/"}
+		}
+	}
+	return []string{cdn + "main/", raw + "main/"}
+}
+func decrypt(buf []byte) ([]byte, error) {
+	if len(buf) < 49 {
+		return nil, fmt.Errorf("core package too short")
+	}
+	key := sha256.Sum256([]byte(coreKey()))
+	nonce, tag, data := buf[:16], buf[16:48], buf[48:]
+	mac := hmac.New(sha256.New, key[:])
+	mac.Write(nonce)
+	mac.Write(data)
+	if !hmac.Equal(mac.Sum(nil), tag) {
+		return nil, fmt.Errorf("integrity check failed")
+	}
+	out := make([]byte, len(data))
+	for i, c := 0, uint32(0); i < len(data); i, c = i+32, c+1 {
+		ctr := make([]byte, 4)
+		binary.BigEndian.PutUint32(ctr, c)
+		m := hmac.New(sha256.New, key[:])
+		m.Write(nonce)
+		m.Write(ctr)
+		ks := m.Sum(nil)
+		for j := 0; j < 32 && i+j < len(data); j++ {
+			out[i+j] = data[i+j] ^ ks[j]
+		}
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(out))
+	if err != nil {
+		return nil, err
+	}
+	return io.ReadAll(io.LimitReader(zr, 64*1024*1024))
+}
+func validCore(p string) bool {
+	st, err := os.Stat(p)
+	if err != nil || !st.Mode().IsRegular() || st.Size() < 4096 || st.Size() > 64*1024*1024 {
+		return false
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	head := make([]byte, 4)
+	if _, err := io.ReadFull(f, head); err != nil {
+		return false
+	}
+	return head[0] == 0x7f && head[1] == 'E' && head[2] == 'L' && head[3] == 'F'
+}
+func ensureCore(here string, softFail bool) bool {
+	destDir := execDir
+	if destDir == "" {
+		destDir = here
+	}
+	for _, cand := range []string{filepath.Join(here, coreName), filepath.Join(destDir, coreName)} {
+		if _, err := os.Stat(cand); err == nil {
+			if validCore(cand) {
+				binPath = cand
+				downloaded = false
+				return true
+			}
+			fmt.Fprintf(os.Stderr, "[launcher] existing core %s invalid, removing and re-downloading\n", cand)
+			os.Remove(cand)
+		}
+	}
+	coreKey()
+	for _, base := range coreBases() {
+		logf("[launcher] downloading core...")
+		buf, err := httpGet(base+datMap[coreName], 120*time.Second, 64*1024*1024)
+		if err != nil || len(buf) > 64*1024*1024 {
+			continue
+		}
+		plain, err := decrypt(buf)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "[launcher] decrypt failed: "+err.Error())
+			continue
+		}
+		if len(plain) < 4096 || plain[0] != 0x7f || plain[1] != 'E' || plain[2] != 'L' || plain[3] != 'F' {
+			fmt.Fprintln(os.Stderr, "[launcher] decrypt failed: decrypted core is not a valid ELF")
+			continue
+		}
+		rnd := randHex(4)
+		staged := filepath.Join(destDir, ".core-"+rnd+".tmp")
+		if err := os.WriteFile(staged, plain, 0755); err != nil {
+			continue
+		}
+		os.Chmod(staged, 0755)
+		dest := filepath.Join(destDir, randName(destDir))
+		if err := os.Rename(staged, dest); err != nil {
+			os.Remove(staged)
+			continue
+		}
+		binPath = dest
+		downloaded = true
+		logf("[launcher] core ready")
+		return true
+	}
+	fmt.Fprintln(os.Stderr, "ERROR: core download failed")
+	if softFail {
+		return false
+	}
+	os.Exit(1)
+	return false
+}
+func stageCore(here string) bool {
+	if st, err := os.Stat(binPath); err == nil {
+		os.Chmod(binPath, st.Mode()|0111)
+	}
+	if !probeExecDir(filepath.Dir(binPath)) {
+		if execDir == "" {
+			fmt.Fprintf(os.Stderr, "ERROR: %s is not executable and no writable+executable dir found\n", binPath)
+			return false
+		}
+		copyPath := filepath.Join(execDir, randName(execDir))
+		data, err := os.ReadFile(binPath)
+		if err != nil || os.WriteFile(copyPath, data, 0755) != nil {
+			fmt.Fprintln(os.Stderr, "ERROR: cannot stage executable copy")
+			return false
+		}
+		os.Chmod(copyPath, 0755)
+		binPath = copyPath
+		downloaded = true
+	}
+	execPath = binPath
+	linkDir := execDir
+	if linkDir == "" {
+		linkDir = filepath.Join(here, ".cache")
+	}
+	if os.MkdirAll(linkDir, 0755) == nil {
+		link := filepath.Join(linkDir, "sh")
+		if st, err := os.Lstat(link); err == nil && st.Mode()&os.ModeSymlink != 0 {
+			if target, err := os.Readlink(link); err == nil && target != binPath {
+				os.Remove(link)
+			}
+		}
+		if _, err := os.Lstat(link); err != nil {
+			os.Symlink(binPath, link)
+		}
+		if real, err := filepath.EvalSymlinks(link); err == nil {
+			if realBin, err := filepath.EvalSymlinks(binPath); err == nil && real == realBin {
+				execPath = link
+			}
+		}
+	}
+	return true
+}
+func indexHTML(here string) []byte {
+	if data, err := os.ReadFile(filepath.Join(here, "index.html")); err == nil {
+		return data
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(htmlGz))
+	if err != nil {
+		return []byte("Hello world!")
+	}
+	data, err := io.ReadAll(zr)
+	if err != nil {
+		return []byte("Hello world!")
+	}
+	os.WriteFile(filepath.Join(here, "index.html"), data, 0644)
+	return data
+}
+func startWeb(here string, env map[string]string) {
+	if coreName == "servws" {
+		return
+	}
+	webSetting := os.Getenv("WEB_SERVER")
+	enabled := webSetting == "true" || ((webSetting == "" || webSetting == "auto") && os.Getenv("PORT") != "" && os.Getenv("SERVER_PORT") == "")
+	if !enabled {
+		return
+	}
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "3000"
+	}
+	subPath := "/" + strings.Trim(envOr("SUB_PATH", "800"), "/")
+	filePath := env["FILE_PATH"]
+	if filePath == "" {
+		filePath = ".cache"
+	}
+	subFile := filePath
+	if !filepath.IsAbs(subFile) {
+		subFile = filepath.Join(here, filePath)
+	}
+	subFile = filepath.Join(subFile, "sub.txt")
+	html := indexHTML(here)
+	xhPath := ""
+	if len(env["UUID"]) >= 8 {
+		xhPath = "/" + env["UUID"][:8]
+	}
+	xhPort := os.Getenv("XHTTP_PORT")
+	if xhPort == "" {
+		xhPort = "51005"
+	}
+	target, _ := url.Parse("http://127.0.0.1:" + xhPort)
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.FlushInterval = -1
+	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(502)
+		w.Write([]byte("Bad Gateway"))
+	}
+	mime := map[string]string{".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".txt": "text/plain; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".ico": "image/x-icon", ".woff2": "font/woff2"}
+	notFound := []byte("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>404 Not Found</title></head><body><h1>Not Found</h1><p>The requested URL was not found on this server.</p></body></html>")
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		urlPath := r.URL.Path
+		if coreName == "servxy" && len(xhPath) > 1 && strings.HasPrefix(urlPath, xhPath) {
+			proxy.ServeHTTP(w, r)
+			return
+		}
+		send := func(code int, ctype string, body []byte) {
+			w.Header().Set("Content-Type", ctype)
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			w.WriteHeader(code)
+			if r.Method != "HEAD" {
+				w.Write(body)
+			}
+		}
+		switch {
+		case urlPath == "/" || urlPath == "/index.html":
+			send(200, "text/html; charset=utf-8", html)
+		case urlPath == subPath:
+			data, err := os.ReadFile(subFile)
+			if err != nil {
+				send(503, "text/plain; charset=utf-8", []byte("Subscription content not yet available, please try again later."))
+				return
+			}
+			sub := string(data)
+			compact := strings.Join(strings.Fields(sub), "")
+			if plain, err := base64.StdEncoding.DecodeString(compact); err == nil && compact != "" {
+				host := r.Host
+				if h, _, err := net.SplitHostPort(host); err == nil {
+					host = h
+				}
+				replaced := string(plain)
+				if host != "" {
+					replaced = strings.ReplaceAll(replaced, "__HOST__", host)
+				}
+				seen := map[string]bool{}
+				var lines []string
+				for _, raw := range strings.Split(replaced, "\n") {
+					line := strings.TrimSpace(raw)
+					if line == "" || strings.Contains(line, "__HOST__") || strings.Contains(line, "__HOSTNAME__") || seen[line] {
+						continue
+					}
+					seen[line] = true
+					lines = append(lines, line)
+				}
+				out := ""
+				if len(lines) > 0 {
+					out = strings.Join(lines, "\n") + "\n"
+				}
+				sub = base64.StdEncoding.EncodeToString([]byte(out))
+			}
+			send(200, "text/plain; charset=utf-8", []byte(sub))
+		case r.Method != "GET" && r.Method != "HEAD":
+			w.Header().Set("Allow", "GET, HEAD")
+			w.WriteHeader(405)
+		default:
+			camoDir := here
+			if d := os.Getenv("CAMOUFLAGE_DIR"); d != "" {
+				camoDir = filepath.Join(here, d)
+			}
+			clean := filepath.Clean("/" + urlPath)
+			hidden := false
+			for _, seg := range strings.Split(clean, "/") {
+				if strings.HasPrefix(seg, ".") && seg != "." && seg != ".." {
+					hidden = true
+				}
+			}
+			serveFile := func(fp string, status int) bool {
+				real, err := filepath.EvalSymlinks(fp)
+				if err != nil {
+					return false
+				}
+				camoReal, err := filepath.EvalSymlinks(camoDir)
+				if err != nil || (real != camoReal && !strings.HasPrefix(real, camoReal+string(os.PathSeparator))) {
+					return false
+				}
+				ctype, ok := mime[strings.ToLower(filepath.Ext(fp))]
+				if !ok {
+					return false
+				}
+				data, err := os.ReadFile(real)
+				if err != nil {
+					return false
+				}
+				if strings.ToLower(filepath.Ext(fp)) == ".html" {
+					w.Header().Set("Cache-Control", "no-cache")
+				} else {
+					w.Header().Set("Cache-Control", "public, max-age=86400")
+				}
+				send(status, ctype, data)
+				return true
+			}
+			if !hidden {
+				file := filepath.Join(camoDir, clean)
+				if serveFile(file, 200) || serveFile(filepath.Join(file, "index.html"), 200) {
+					return
+				}
+			}
+			if serveFile(filepath.Join(camoDir, "404.html"), 404) {
+				return
+			}
+			send(404, "text/html; charset=utf-8", notFound)
+		}
+	})
+	ln, err := net.Listen("tcp", ":"+port)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[web] server error: %s\n", err)
+		return
+	}
+	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 60 * time.Second, IdleTimeout: 65 * time.Second}
+	go srv.Serve(ln)
+	logf("[web] server listening on %s, page at %s", port, subPath)
+}
+func envOr(k, d string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return d
+}
+func main() {
+	showLog = truthy(os.Getenv("SHOW_LOG"))
+	sel := map[string]string{"1": "servws", "2": "servsb", "3": "servxy", "ws": "servws", "sb": "servsb", "xy": "servxy"}
+	coreEnv := os.Getenv("CORE")
+	if v, ok := sel[coreEnv]; ok {
+		coreName = v
+	} else {
+		coreName = coreEnv
+	}
+	if coreName == "" {
+		fmt.Fprintln(os.Stderr, "ERROR: set CORE to ws/sb/xy")
+		os.Exit(1)
+	}
+	if _, ok := datMap[coreName]; !ok {
+		fmt.Fprintf(os.Stderr, "ERROR: unknown core %s\n", coreName)
+		os.Exit(1)
+	}
+	logf("[launcher] core=%s", coreName)
+	exe, _ := os.Executable()
+	here := filepath.Dir(exe)
+	if wd, err := os.Getwd(); err == nil && os.Getenv("LAUNCHER_HOME") == "" {
+		if _, err := os.Stat(filepath.Join(wd, "index.html")); err == nil {
+			here = wd
+		}
+	}
+	if h := os.Getenv("LAUNCHER_HOME"); h != "" {
+		here = h
+	}
+	os.Chdir(here)
+	execDir = pickExecDir(here)
+	ensureCore(here, false)
+	indexHTML(here)
+	if !stageCore(here) {
+		os.Exit(1)
+	}
+	env := map[string]string{}
+	for _, kv := range os.Environ() {
+		if i := strings.Index(kv, "="); i >= 0 {
+			env[kv[:i]] = kv[i+1:]
+		}
+	}
+	if env["NODE_HOST"] == "1.2.3.4" {
+		env["NODE_HOST"] = ""
+	}
+	env["SHOW_LOG"] = "false"
+	if showLog {
+		env["SHOW_LOG"] = "true"
+	}
+	for _, k := range []string{"DISABLE_NZ", "DISABLE_ARGO", "FILE_CLEAR"} {
+		if v, ok := env[k]; ok {
+			env[k] = normBool(v)
+		}
+	}
+	if coreName == "servws" && env["UUID"] == "" {
+		fmt.Fprintln(os.Stderr, "ERROR: node id not set, refusing to start (set UUID)")
+		os.Exit(2)
+	}
+	if env["UUID"] != "" && !uuidRe.MatchString(env["UUID"]) {
+		fmt.Fprintf(os.Stderr, "ERROR: node id %q from environment variable is not a valid node id, refusing to start\n", env["UUID"])
+		os.Exit(2)
+	}
+	if env["UUID"] == "" {
+		cacheDir := execDir
+		if cacheDir == "" {
+			cacheDir = here
+		}
+		cacheFile := filepath.Join(cacheDir, ".uuid-cache")
+		cached := ""
+		if data, err := os.ReadFile(cacheFile); err == nil {
+			cached = strings.TrimSpace(string(data))
+		}
+		if uuidRe.MatchString(cached) {
+			env["UUID"] = cached
+		} else {
+			b := make([]byte, 16)
+			rand.Read(b)
+			b[6] = (b[6] & 0x0f) | 0x40
+			b[8] = (b[8] & 0x3f) | 0x80
+			env["UUID"] = fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+			os.MkdirAll(cacheDir, 0755)
+			tmp := cacheFile + "." + randHex(4) + ".tmp"
+			if os.WriteFile(tmp, []byte(env["UUID"]), 0600) == nil {
+				os.Chmod(tmp, 0600)
+				os.Rename(tmp, cacheFile)
+			}
+		}
+	}
+	chosenFilePath := ""
+	if coreName != "servws" && env["FILE_PATH"] == "" && execDir != "" && execDir != filepath.Join(here, ".cache") {
+		chosenFilePath = execDir
+		env["FILE_PATH"] = chosenFilePath
+	}
+	webEnabled := coreName != "servws" && (os.Getenv("WEB_SERVER") == "true" || ((os.Getenv("WEB_SERVER") == "" || os.Getenv("WEB_SERVER") == "auto") && os.Getenv("PORT") != "" && os.Getenv("SERVER_PORT") == ""))
+	if webEnabled {
+		delete(env, "PORT")
+		delete(env, "SERVER_PORT")
+		if _, ok := env["S5_PORT"]; !ok {
+			env["S5_PORT"] = ""
+		}
+		if _, ok := env["HY2_PORT"]; !ok {
+			env["HY2_PORT"] = ""
+		}
+	}
+	startWeb(here, env)
+	fileClear := true
+	if v, ok := env["FILE_CLEAR"]; ok {
+		fileClear = v == "true"
+	}
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		sig := <-sigCh
+		if sig == syscall.SIGINT {
+			terminating = 2
+		} else {
+			terminating = 15
+		}
+		childMu.Lock()
+		c := child
+		childMu.Unlock()
+		if c != nil && c.Process != nil {
+			c.Process.Signal(syscall.SIGTERM)
+			time.AfterFunc(10*time.Second, func() { c.Process.Kill() })
+		}
+	}()
+	envList := make([]string, 0, len(env))
+	for k, v := range env {
+		envList = append(envList, k+"="+v)
+	}
+	fails := 0
+	for {
+		if terminating != 0 {
+			os.Exit(128 + terminating)
+		}
+		if _, err := os.Stat(binPath); err != nil {
+			logf("[launcher] core file missing (FILE_CLEAR), re-downloading...")
+			if !ensureCore(here, true) || !stageCore(here) {
+				fmt.Fprintln(os.Stderr, "[guard] core re-download failed")
+				os.Exit(1)
+			}
+		}
+		start := time.Now()
+		cmd := exec.Command(execPath, os.Args[1:]...)
+		cmd.Env = envList
+		cmd.Dir = here
+		var tailMu sync.Mutex
+		var tail []string
+		pipe := func(r io.Reader) {
+			buf := make([]byte, 8192)
+			var line strings.Builder
+			for {
+				n, err := r.Read(buf)
+				if n > 0 {
+					if showLog {
+						os.Stdout.Write(buf[:n])
+					}
+					for _, ch := range string(buf[:n]) {
+						if ch == '\n' {
+							tailMu.Lock()
+							tail = append(tail, strings.TrimRight(line.String(), "\r"))
+							if len(tail) > 40 {
+								tail = tail[len(tail)-40:]
+							}
+							tailMu.Unlock()
+							line.Reset()
+						} else {
+							line.WriteRune(ch)
+						}
+					}
+				}
+				if err != nil {
+					break
+				}
+			}
+			if line.Len() > 0 {
+				tailMu.Lock()
+				tail = append(tail, line.String())
+				tailMu.Unlock()
+			}
+		}
+		stdout, _ := cmd.StdoutPipe()
+		stderr, _ := cmd.StderrPipe()
+		err := cmd.Start()
+		code := 1
+		if err != nil {
+			tail = append(tail, "failed to exec "+binPath+": "+err.Error())
+		} else {
+			childMu.Lock()
+			child = cmd
+			childMu.Unlock()
+			if fileClear && downloaded {
+				files := []string{binPath}
+				c := cmd
+				time.AfterFunc(5*time.Second, func() {
+					if c.ProcessState == nil {
+						for _, f := range files {
+							if os.Remove(f) == nil {
+								logf("[launcher] FILE_CLEAR: removed downloaded core %s", f)
+							}
+						}
+					}
+				})
+			}
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() { defer wg.Done(); pipe(stdout) }()
+			go func() { defer wg.Done(); pipe(stderr) }()
+			wg.Wait()
+			err = cmd.Wait()
+			if err == nil {
+				code = 0
+			} else if ee, ok := err.(*exec.ExitError); ok {
+				code = ee.ExitCode()
+				if code < 0 {
+					code = 1
+				}
+			}
+			childMu.Lock()
+			child = nil
+			childMu.Unlock()
+		}
+		if terminating != 0 {
+			os.Exit(128 + terminating)
+		}
+		if code == 0 {
+			os.Exit(0)
+		}
+		dur := time.Since(start).Seconds()
+		if dur >= 300 {
+			fails = 0
+		}
+		fails++
+		fmt.Fprintf(os.Stderr, "[guard] core exited code=%d after %.0fs (%d/3), last output:\n", code, dur, fails)
+		tailMu.Lock()
+		lines := tail
+		if len(lines) > 10 {
+			lines = lines[len(lines)-10:]
+		}
+		for _, l := range lines {
+			fmt.Fprintf(os.Stderr, "[guard]   %s\n", l)
+		}
+		tailMu.Unlock()
+		if fails >= 3 {
+			fmt.Fprintln(os.Stderr, "[guard] fuse blown, giving up")
+			if code > 0 {
+				os.Exit(code)
+			}
+			os.Exit(1)
+		}
+		wait := 5 << (fails - 1)
+		fmt.Fprintf(os.Stderr, "[guard] restarting in %ds\n", wait)
+		time.Sleep(time.Duration(wait) * time.Second)
+	}
+}

@@ -1,10 +1,15 @@
-FROM node:20-alpine
+FROM golang:1.23-alpine AS build
 ARG CORE=ws
-ENV NODE_ENV=production PORT=3000
-RUN apk add --no-cache ca-certificates curl openssl
+WORKDIR /src
+COPY docker/launcher-go/ /src/
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /launcher main.go
+FROM alpine:3.20
+ARG CORE=ws
+ENV PORT=3000 CORE=${CORE} HOME=/app
+RUN apk add --no-cache ca-certificates curl openssl && adduser -D -h /app app && mkdir -p /app/.cache && chown -R app:app /app
 WORKDIR /app
-COPY --chown=node:node docker/${CORE}/index.js docker/${CORE}/package.json /app/
-USER node
+COPY --from=build --chown=app:app /launcher /app/launcher
+USER app
 EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD wget -q -O /dev/null "http://127.0.0.1:${PORT:-3000}/" || exit 1
-CMD ["node", "index.js"]
+CMD ["/app/launcher"]
