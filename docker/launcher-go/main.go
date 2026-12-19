@@ -330,23 +330,25 @@ func parsePort(v string) (int, bool) {
 	return n, true
 }
 func webPort() (int, bool) {
-	raw := strings.TrimSpace(os.Getenv("WEB_PORT"))
-	if n, ok := parsePort(raw); ok {
-		return n, true
-	}
 	for _, k := range []string{"PORT", "SERVER_PORT"} {
 		if n, ok := parsePort(os.Getenv(k)); ok {
-			return n, raw == ""
+			return n, true
 		}
 	}
-	return 3000, raw == ""
+	return 3000, true
+}
+func disableWeb() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("DISABLE_WEB"))) {
+	case "true", "1", "yes", "on":
+		return true
+	}
+	return false
 }
 func webOn() bool {
 	if coreName == "servws" {
 		return false
 	}
-	_, on := webPort()
-	return on
+	return !disableWeb()
 }
 func startWeb(here string, env map[string]string) {
 	if !webOn() {
@@ -602,7 +604,7 @@ func main() {
 	} else {
 		delete(env, "DISABLE_XHTTP")
 	}
-	if !webEnabled && coreName != "servws" && strings.TrimSpace(os.Getenv("WEB_PORT")) != "" && strings.Trim(strings.TrimSpace(os.Getenv("WEB_PORT")), "0") == "" {
+	if !webEnabled && coreName != "servws" {
 		delete(env, "PORT")
 		delete(env, "SERVER_PORT")
 		if _, ok := env["S5_PORT"]; !ok {
