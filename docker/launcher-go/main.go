@@ -411,9 +411,6 @@ func startWeb(here string, env map[string]string) {
 			w.WriteHeader(405)
 		default:
 			camoDir := here
-			if d := os.Getenv("CAMOUFLAGE_DIR"); d != "" {
-				camoDir = filepath.Join(here, d)
-			}
 			clean := filepath.Clean("/" + urlPath)
 			hidden := false
 			for _, seg := range strings.Split(clean, "/") {
