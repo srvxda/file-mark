@@ -597,7 +597,7 @@ func main() {
 		}
 	}
 	showLog = truthy(cfg("SHOW_LOG"))
-	if strings.TrimSpace(cfg("APP_NAME")) != "" {
+	if strings.TrimSpace(cfg("APP_NAME")) != "" && !strings.EqualFold(strings.TrimSpace(cfg("APP_NAME")), "server") {
 		html := indexHTML(here)
 		n, _ := webPort()
 		mux := http.NewServeMux()
