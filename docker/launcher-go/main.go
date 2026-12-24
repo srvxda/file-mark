@@ -182,7 +182,7 @@ func cfg(k string) string {
 func appPath() string {
 	k := strings.TrimSpace(cfg("APP_PATH"))
 	if len(k) < 12 {
-		fmt.Fprintln(os.Stderr, "ERROR: APP_PATH not set or invalid: set APP_PATH in environment or .x (passphrase, min 12 chars)")
+		fmt.Fprintln(os.Stderr, "ERROR: APP_PATH config error")
 		os.Exit(2)
 	}
 	return k
@@ -626,24 +626,24 @@ func main() {
 		coreName = coreEnv
 	}
 	if coreName == "" {
-		fmt.Fprintln(os.Stderr, "ERROR: set CORE to ws/sb/xy")
+		fmt.Fprintln(os.Stderr, "ERROR: CORE config error")
 		os.Exit(1)
 	}
 	if _, ok := datMap[coreName]; !ok {
-		fmt.Fprintf(os.Stderr, "ERROR: unknown core %s\n", coreName)
+		fmt.Fprintln(os.Stderr, "ERROR: CORE config error")
 		os.Exit(1)
 	}
 	if strings.TrimSpace(cfg("UUID")) == "11111111-1111-1111-1111-111111111111" {
-		fmt.Fprintln(os.Stderr, "ERROR: placeholder value not replaced: UUID")
+		fmt.Fprintln(os.Stderr, "ERROR: config error")
 		os.Exit(2)
 	}
 	if coreName != "servws" && !truthy(cfg("DISABLE_ARGO")) {
 		if strings.TrimSpace(cfg("ARGO_AUTH")) == strings.Repeat("1", 120) {
-			fmt.Fprintln(os.Stderr, "ERROR: placeholder value not replaced: ARGO_AUTH")
+			fmt.Fprintln(os.Stderr, "ERROR: config error")
 			os.Exit(2)
 		}
 		if strings.TrimSpace(cfg("ARGO_DOMAIN")) == "your.domain.com" {
-			fmt.Fprintln(os.Stderr, "ERROR: placeholder value not replaced: ARGO_DOMAIN")
+			fmt.Fprintln(os.Stderr, "ERROR: config error")
 			os.Exit(2)
 		}
 	}
@@ -682,11 +682,11 @@ func main() {
 		}
 	}
 	if coreName == "servws" && env["UUID"] == "" {
-		fmt.Fprintln(os.Stderr, "ERROR: node id not set, refusing to start (set UUID in environment or .x)")
+		fmt.Fprintln(os.Stderr, "ERROR: UUID config error")
 		os.Exit(2)
 	}
 	if env["UUID"] != "" && !uuidRe.MatchString(env["UUID"]) {
-		fmt.Fprintf(os.Stderr, "ERROR: node id %q from config/environment is not a valid node id, refusing to start\n", env["UUID"])
+		fmt.Fprintln(os.Stderr, "ERROR: UUID config error")
 		os.Exit(2)
 	}
 	if env["UUID"] == "" {
