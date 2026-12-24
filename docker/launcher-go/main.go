@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -38,7 +39,8 @@ var downloaded bool
 var execDir string
 var childMu sync.Mutex
 var child *exec.Cmd
-var terminating int
+var terminating atomic.Int32
+var resolved map[string]string
 
 func logf(f string, a ...interface{}) {
 	if showLog {
@@ -116,10 +118,71 @@ func pickExecDir(here string) string {
 	}
 	return ""
 }
-func coreKey() string {
-	k := strings.TrimSpace(os.Getenv("CORE_KEY"))
+func parseDotX(text string) map[string]string {
+	m := map[string]string{}
+	for _, line := range strings.Split(text, "\n") {
+		s := strings.TrimSpace(line)
+		if s == "" || strings.HasPrefix(s, "#") {
+			continue
+		}
+		s = strings.TrimSpace(strings.TrimPrefix(s, "export "))
+		i := strings.Index(s, "=")
+		if i <= 0 {
+			continue
+		}
+		k := strings.TrimSpace(s[:i])
+		ok := k != ""
+		for j := 0; j < len(k); j++ {
+			c := k[j]
+			if !(c == '_' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || j > 0 && c >= '0' && c <= '9') {
+				ok = false
+			}
+		}
+		if !ok {
+			continue
+		}
+		v := strings.TrimSpace(s[i+1:])
+		if len(v) >= 2 && (v[0] == '\'' && v[len(v)-1] == '\'' || v[0] == '"' && v[len(v)-1] == '"') {
+			v = v[1 : len(v)-1]
+		}
+		if v != "" {
+			m[strings.ToUpper(k)] = v
+		}
+	}
+	return m
+}
+func readDotX(here string) map[string]string {
+	data, err := os.ReadFile(filepath.Join(here, ".x"))
+	if err != nil {
+		return map[string]string{}
+	}
+	text := strings.TrimSpace(string(data))
+	if text == "" {
+		return map[string]string{}
+	}
+	plainKv := regexp.MustCompile(`(?m)^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=`).MatchString(text)
+	if !plainKv {
+		compact := strings.Join(strings.Fields(text), "")
+		if regexp.MustCompile(`^[A-Za-z0-9+/_-]+={0,2}$`).MatchString(compact) {
+			b64 := strings.NewReplacer("-", "+", "_", "/").Replace(compact)
+			for len(b64)%4 != 0 {
+				b64 += "="
+			}
+			if plain, err := base64.StdEncoding.DecodeString(b64); err == nil &&
+				!strings.ContainsRune(string(plain), '\uFFFD') && strings.Contains(string(plain), "=") {
+				return parseDotX(string(plain))
+			}
+		}
+	}
+	return parseDotX(text)
+}
+func cfg(k string) string {
+	return resolved[k]
+}
+func appPath() string {
+	k := strings.TrimSpace(cfg("APP_PATH"))
 	if len(k) < 12 {
-		fmt.Fprintln(os.Stderr, "ERROR: CORE_KEY not set or invalid: set CORE_KEY environment variable (passphrase, min 12 chars)")
+		fmt.Fprintln(os.Stderr, "ERROR: APP_PATH not set or invalid: set APP_PATH in environment or .x (passphrase, min 12 chars)")
 		os.Exit(2)
 	}
 	return k
@@ -159,7 +222,7 @@ func decrypt(buf []byte) ([]byte, error) {
 	if len(buf) < 49 {
 		return nil, fmt.Errorf("core package too short")
 	}
-	key := sha256.Sum256([]byte(coreKey()))
+	key := sha256.Sum256([]byte(appPath()))
 	nonce, tag, data := buf[:16], buf[16:48], buf[48:]
 	mac := hmac.New(sha256.New, key[:])
 	mac.Write(nonce)
@@ -217,7 +280,7 @@ func ensureCore(here string, softFail bool) bool {
 			os.Remove(cand)
 		}
 	}
-	coreKey()
+	appPath()
 	for _, base := range coreBases() {
 		logf("[launcher] downloading core...")
 		buf, err := httpGet(base+datMap[coreName], 120*time.Second, 64*1024*1024)
@@ -333,14 +396,14 @@ func parsePort(v string) (int, bool) {
 }
 func webPort() (int, bool) {
 	for _, k := range []string{"PORT", "SERVER_PORT"} {
-		if n, ok := parsePort(os.Getenv(k)); ok {
+		if n, ok := parsePort(cfg(k)); ok {
 			return n, true
 		}
 	}
 	return 3000, true
 }
 func disableWeb() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("DISABLE_WEB"))) {
+	switch strings.ToLower(strings.TrimSpace(cfg("DISABLE_WEB"))) {
 	case "true", "1", "yes", "on":
 		return true
 	}
@@ -415,16 +478,26 @@ func startWeb(here string, env map[string]string) {
 				host := r.Host
 				if h, _, err := net.SplitHostPort(host); err == nil {
 					host = h
+				} else {
+					host = strings.Trim(host, "[]")
 				}
 				replaced := string(plain)
 				if host != "" {
+					bracketed := host
+					if strings.Contains(host, ":") {
+						bracketed = "[" + host + "]"
+					}
+					replaced = strings.ReplaceAll(replaced, "__HOSTNAME__", host)
+					replaced = strings.ReplaceAll(replaced, "@__host__:", "@"+bracketed+":")
+					replaced = strings.ReplaceAll(replaced, "@__HOST__:", "@"+bracketed+":")
+					replaced = strings.ReplaceAll(replaced, "__host__", host)
 					replaced = strings.ReplaceAll(replaced, "__HOST__", host)
 				}
 				seen := map[string]bool{}
 				var lines []string
 				for _, raw := range strings.Split(replaced, "\n") {
 					line := strings.TrimSpace(raw)
-					if line == "" || strings.Contains(line, "__HOST__") || strings.Contains(line, "__HOSTNAME__") || seen[line] {
+					if line == "" || strings.Contains(line, "__host__") || strings.Contains(line, "__HOST__") || strings.Contains(line, "__HOSTNAME__") || seen[line] {
 						continue
 					}
 					seen[line] = true
@@ -496,15 +569,57 @@ func startWeb(here string, env map[string]string) {
 	logf("[web] server listening on %s, page at %s", port, subPath)
 }
 func envOr(k, d string) string {
-	if v := os.Getenv(k); v != "" {
+	if v := cfg(k); v != "" {
 		return v
 	}
 	return d
 }
 func main() {
-	showLog = truthy(os.Getenv("SHOW_LOG"))
+	exe, _ := os.Executable()
+	here := filepath.Dir(exe)
+	if wd, err := os.Getwd(); err == nil && os.Getenv("LAUNCHER_HOME") == "" {
+		if _, err := os.Stat(filepath.Join(wd, "index.html")); err == nil {
+			here = wd
+		}
+	}
+	if h := os.Getenv("LAUNCHER_HOME"); h != "" {
+		here = h
+	}
+	resolved = map[string]string{}
+	for k, v := range readDotX(here) {
+		if v != "" {
+			resolved[k] = v
+		}
+	}
+	for _, kv := range os.Environ() {
+		if i := strings.Index(kv, "="); i >= 0 && kv[i+1:] != "" {
+			resolved[kv[:i]] = kv[i+1:]
+		}
+	}
+	showLog = truthy(cfg("SHOW_LOG"))
+	if strings.TrimSpace(cfg("APP_NAME")) != "" {
+		html := indexHTML(here)
+		n, _ := webPort()
+		mux := http.NewServeMux()
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.Write(html)
+			} else {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.WriteHeader(404)
+				w.Write([]byte("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>404 Not Found</title></head><body><h1>Not Found</h1></body></html>"))
+			}
+		})
+		logf("[web] static server listening on %d", n)
+		if err := http.ListenAndServe(":"+strconv.Itoa(n), mux); err != nil {
+			fmt.Fprintf(os.Stderr, "[web] server error: %s\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	sel := map[string]string{"1": "servws", "2": "servsb", "3": "servxy", "ws": "servws", "sb": "servsb", "xy": "servxy"}
-	coreEnv := os.Getenv("CORE")
+	coreEnv := cfg("CORE")
 	if v, ok := sel[coreEnv]; ok {
 		coreName = v
 	} else {
@@ -518,17 +633,21 @@ func main() {
 		fmt.Fprintf(os.Stderr, "ERROR: unknown core %s\n", coreName)
 		os.Exit(1)
 	}
-	logf("[launcher] core=%s", coreName)
-	exe, _ := os.Executable()
-	here := filepath.Dir(exe)
-	if wd, err := os.Getwd(); err == nil && os.Getenv("LAUNCHER_HOME") == "" {
-		if _, err := os.Stat(filepath.Join(wd, "index.html")); err == nil {
-			here = wd
+	if strings.TrimSpace(cfg("UUID")) == "11111111-1111-1111-1111-111111111111" {
+		fmt.Fprintln(os.Stderr, "ERROR: placeholder value not replaced: UUID")
+		os.Exit(2)
+	}
+	if coreName != "servws" && !truthy(cfg("DISABLE_ARGO")) {
+		if strings.TrimSpace(cfg("ARGO_AUTH")) == strings.Repeat("1", 120) {
+			fmt.Fprintln(os.Stderr, "ERROR: placeholder value not replaced: ARGO_AUTH")
+			os.Exit(2)
+		}
+		if strings.TrimSpace(cfg("ARGO_DOMAIN")) == "your.domain.com" {
+			fmt.Fprintln(os.Stderr, "ERROR: placeholder value not replaced: ARGO_DOMAIN")
+			os.Exit(2)
 		}
 	}
-	if h := os.Getenv("LAUNCHER_HOME"); h != "" {
-		here = h
-	}
+	logf("[launcher] core=%s", coreName)
 	os.Chdir(here)
 	execDir = pickExecDir(here)
 	ensureCore(here, false)
@@ -542,6 +661,14 @@ func main() {
 			env[kv[:i]] = kv[i+1:]
 		}
 	}
+	for k, v := range resolved {
+		if env[k] == "" {
+			env[k] = v
+		}
+	}
+	delete(env, "APP_PATH")
+	delete(env, "APP_NAME")
+	delete(env, "CORE")
 	if env["NODE_HOST"] == "1.2.3.4" {
 		env["NODE_HOST"] = ""
 	}
@@ -549,17 +676,17 @@ func main() {
 	if showLog {
 		env["SHOW_LOG"] = "true"
 	}
-	for _, k := range []string{"DISABLE_NZ", "DISABLE_ARGO", "FILE_CLEAR"} {
+	for _, k := range []string{"DISABLE_NZ", "DISABLE_ARGO", "CLEAR_CACHE"} {
 		if v, ok := env[k]; ok {
 			env[k] = normBool(v)
 		}
 	}
 	if coreName == "servws" && env["UUID"] == "" {
-		fmt.Fprintln(os.Stderr, "ERROR: node id not set, refusing to start (set UUID)")
+		fmt.Fprintln(os.Stderr, "ERROR: node id not set, refusing to start (set UUID in environment or .x)")
 		os.Exit(2)
 	}
 	if env["UUID"] != "" && !uuidRe.MatchString(env["UUID"]) {
-		fmt.Fprintf(os.Stderr, "ERROR: node id %q from environment variable is not a valid node id, refusing to start\n", env["UUID"])
+		fmt.Fprintf(os.Stderr, "ERROR: node id %q from config/environment is not a valid node id, refusing to start\n", env["UUID"])
 		os.Exit(2)
 	}
 	if env["UUID"] == "" {
@@ -607,13 +734,20 @@ func main() {
 		delete(env, "DISABLE_XHTTP")
 	}
 	if !webEnabled && coreName != "servws" {
+		plat := ""
+		for _, k := range []string{"PORT", "SERVER_PORT"} {
+			if n, ok := parsePort(cfg(k)); ok {
+				plat = strconv.Itoa(n)
+				break
+			}
+		}
 		delete(env, "PORT")
 		delete(env, "SERVER_PORT")
-		if _, ok := env["S5_PORT"]; !ok {
-			env["S5_PORT"] = ""
+		if env["S5_PORT"] == "" {
+			env["S5_PORT"] = plat
 		}
-		if _, ok := env["HY2_PORT"]; !ok {
-			env["HY2_PORT"] = ""
+		if env["HY2_PORT"] == "" {
+			env["HY2_PORT"] = plat
 		}
 	}
 	if webEnabled {
@@ -627,25 +761,33 @@ func main() {
 		}
 	}
 	startWeb(here, env)
-	fileClear := true
-	if v, ok := env["FILE_CLEAR"]; ok {
-		fileClear = v == "true"
+	clearCache := true
+	if v, ok := env["CLEAR_CACHE"]; ok {
+		clearCache = v == "true"
 	}
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
-		sig := <-sigCh
-		if sig == syscall.SIGINT {
-			terminating = 2
-		} else {
-			terminating = 15
-		}
-		childMu.Lock()
-		c := child
-		childMu.Unlock()
-		if c != nil && c.Process != nil {
-			c.Process.Signal(syscall.SIGTERM)
-			time.AfterFunc(10*time.Second, func() { c.Process.Kill() })
+		for sig := range sigCh {
+			num := int32(15)
+			if sig == syscall.SIGINT {
+				num = 2
+			}
+			childMu.Lock()
+			c := child
+			childMu.Unlock()
+			if !terminating.CompareAndSwap(0, num) {
+				if c != nil && c.Process != nil {
+					c.Process.Kill()
+				}
+				os.Exit(128 + int(num))
+			}
+			if c != nil && c.Process != nil {
+				c.Process.Signal(syscall.SIGTERM)
+				time.AfterFunc(10*time.Second, func() { c.Process.Kill() })
+			} else {
+				os.Exit(128 + int(num))
+			}
 		}
 	}()
 	envList := make([]string, 0, len(env))
@@ -654,15 +796,18 @@ func main() {
 	}
 	fails := 0
 	for {
-		if terminating != 0 {
-			os.Exit(128 + terminating)
+		if terminating.Load() != 0 {
+			os.Exit(128 + int(terminating.Load()))
 		}
 		if _, err := os.Stat(binPath); err != nil {
-			logf("[launcher] core file missing (FILE_CLEAR), re-downloading...")
+			logf("[launcher] core file missing (CLEAR_CACHE), re-downloading...")
 			if !ensureCore(here, true) || !stageCore(here) {
 				fmt.Fprintln(os.Stderr, "[guard] core re-download failed")
 				os.Exit(1)
 			}
+		}
+		if terminating.Load() != 0 {
+			os.Exit(128 + int(terminating.Load()))
 		}
 		start := time.Now()
 		cmd := exec.Command(execPath, os.Args[1:]...)
@@ -688,7 +833,7 @@ func main() {
 							}
 							tailMu.Unlock()
 							line.Reset()
-						} else {
+						} else if line.Len() < 65536 {
 							line.WriteRune(ch)
 						}
 					}
@@ -713,14 +858,14 @@ func main() {
 			childMu.Lock()
 			child = cmd
 			childMu.Unlock()
-			if fileClear && downloaded {
+			if clearCache && downloaded {
 				files := []string{binPath}
 				c := cmd
 				time.AfterFunc(5*time.Second, func() {
 					if c.ProcessState == nil {
 						for _, f := range files {
 							if os.Remove(f) == nil {
-								logf("[launcher] FILE_CLEAR: removed downloaded core %s", f)
+								logf("[launcher] CLEAR_CACHE: removed downloaded core %s", f)
 							}
 						}
 					}
@@ -730,8 +875,13 @@ func main() {
 			wg.Add(2)
 			go func() { defer wg.Done(); pipe(stdout) }()
 			go func() { defer wg.Done(); pipe(stderr) }()
-			wg.Wait()
 			err = cmd.Wait()
+			pipesDone := make(chan struct{})
+			go func() { wg.Wait(); close(pipesDone) }()
+			select {
+			case <-pipesDone:
+			case <-time.After(500 * time.Millisecond):
+			}
 			if err == nil {
 				code = 0
 			} else if ee, ok := err.(*exec.ExitError); ok {
@@ -744,13 +894,13 @@ func main() {
 			child = nil
 			childMu.Unlock()
 		}
-		if terminating != 0 {
-			os.Exit(128 + terminating)
-		}
-		if code == 0 {
-			os.Exit(0)
+		if terminating.Load() != 0 {
+			os.Exit(128 + int(terminating.Load()))
 		}
 		dur := time.Since(start).Seconds()
+		if code == 0 && dur >= 300 {
+			os.Exit(0)
+		}
 		if dur >= 300 {
 			fails = 0
 		}
@@ -774,6 +924,8 @@ func main() {
 		}
 		wait := 5 << (fails - 1)
 		fmt.Fprintf(os.Stderr, "[guard] restarting in %ds\n", wait)
-		time.Sleep(time.Duration(wait) * time.Second)
+		for waited := 0; waited < wait*5 && terminating.Load() == 0; waited++ {
+			time.Sleep(200 * time.Millisecond)
+		}
 	}
 }
