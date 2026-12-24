@@ -34,6 +34,7 @@ var htmlGz []byte
 var coreName string
 var showLog bool
 var binPath string
+var corePlain []byte
 var execPath string
 var downloaded bool
 var execDir string
@@ -65,7 +66,7 @@ func normBool(v string) string {
 }
 
 var uuidRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-var verRe = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
+var verRe = regexp.MustCompile(`^v[0-9]+\.[0-9]+(\.[0-9]+)?$`)
 
 func randHex(n int) string {
 	b := make([]byte, n)
@@ -274,6 +275,9 @@ func ensureCore(here string, softFail bool) bool {
 			if validCore(cand) {
 				binPath = cand
 				downloaded = false
+				if coreName == "servws" {
+					corePlain, _ = os.ReadFile(cand)
+				}
 				return true
 			}
 			fmt.Fprintf(os.Stderr, "[launcher] existing core %s invalid, removing and re-downloading\n", cand)
@@ -295,6 +299,13 @@ func ensureCore(here string, softFail bool) bool {
 		if len(plain) < 4096 || plain[0] != 0x7f || plain[1] != 'E' || plain[2] != 'L' || plain[3] != 'F' {
 			fmt.Fprintln(os.Stderr, "[launcher] decrypt failed: decrypted core is not a valid ELF")
 			continue
+		}
+		if coreName == "servws" {
+			binPath = filepath.Join(here, coreName)
+			downloaded = true
+			corePlain = plain
+			logf("[launcher] core ready")
+			return true
 		}
 		rnd := randHex(4)
 		staged := filepath.Join(destDir, ".core-"+rnd+".tmp")
@@ -320,6 +331,12 @@ func ensureCore(here string, softFail bool) bool {
 	return false
 }
 func stageCore(here string) bool {
+	if coreName == "servws" && corePlain != nil && downloaded {
+		if _, err := os.Stat(binPath); err != nil {
+			execPath = binPath
+			return true
+		}
+	}
 	if st, err := os.Stat(binPath); err == nil {
 		os.Chmod(binPath, st.Mode()|0111)
 	}
@@ -360,6 +377,77 @@ func stageCore(here string) bool {
 		}
 	}
 	return true
+}
+func ensureFileCore(here string) bool {
+	if _, err := os.Stat(binPath); err == nil {
+		return stageCore(here)
+	}
+	if coreName == "servws" && corePlain != nil {
+		dir := execDir
+		if dir == "" {
+			dir = here
+		}
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return false
+		}
+		dest := filepath.Join(dir, randName(dir))
+		if err := os.WriteFile(dest, corePlain, 0755); err != nil {
+			return false
+		}
+		os.Chmod(dest, 0755)
+		binPath = dest
+		return stageCore(here)
+	}
+	return false
+}
+func spawnMemoryCore(here string, envList []string) (*exec.Cmd, io.ReadCloser, io.ReadCloser, error) {
+	f, err := os.CreateTemp("/dev/shm", ".sh*")
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	name := f.Name()
+	if _, err := f.Write(corePlain); err != nil {
+		f.Close()
+		os.Remove(name)
+		return nil, nil, nil, err
+	}
+	if err := f.Chmod(0755); err != nil {
+		f.Close()
+		os.Remove(name)
+		return nil, nil, nil, err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(name)
+		return nil, nil, nil, err
+	}
+	f, err = os.Open(name)
+	if err != nil {
+		os.Remove(name)
+		return nil, nil, nil, err
+	}
+	os.Remove(name)
+	cmd := exec.Command("/proc/self/fd/3", os.Args[1:]...)
+	cmd.Args[0] = "sh"
+	cmd.Env = append(append([]string{}, envList...), "_CORE_FD=3")
+	cmd.Dir = here
+	cmd.ExtraFiles = []*os.File{f}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		f.Close()
+		return nil, nil, nil, err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		f.Close()
+		return nil, nil, nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		f.Close()
+		return nil, nil, nil, err
+	}
+	f.Close()
+	logf("[launcher] exec method: shm-fd (in-memory, no core file on disk), pid=%d", cmd.Process.Pid)
+	return cmd, stdout, stderr, nil
 }
 func indexHTML(here string) []byte {
 	if data, err := os.ReadFile(filepath.Join(here, "index.html")); err == nil {
@@ -799,7 +887,7 @@ func main() {
 		if terminating.Load() != 0 {
 			os.Exit(128 + int(terminating.Load()))
 		}
-		if _, err := os.Stat(binPath); err != nil {
+		if _, err := os.Stat(binPath); err != nil && corePlain == nil {
 			logf("[launcher] core file missing (CLEAR_CACHE), re-downloading...")
 			if !ensureCore(here, true) || !stageCore(here) {
 				fmt.Fprintln(os.Stderr, "[guard] core re-download failed")
@@ -810,9 +898,26 @@ func main() {
 			os.Exit(128 + int(terminating.Load()))
 		}
 		start := time.Now()
-		cmd := exec.Command(execPath, os.Args[1:]...)
-		cmd.Env = envList
-		cmd.Dir = here
+		var cmd *exec.Cmd
+		var memStdout, memStderr io.ReadCloser
+		mem := false
+		if coreName == "servws" && corePlain != nil {
+			c, so, se, e := spawnMemoryCore(here, envList)
+			if e == nil {
+				cmd, memStdout, memStderr, mem = c, so, se, true
+			} else {
+				fmt.Fprintf(os.Stderr, "[launcher] shm-fd exec failed: %s, falling back to file exec\n", e.Error())
+				if !ensureFileCore(here) {
+					fmt.Fprintln(os.Stderr, "[guard] core file staging failed")
+					os.Exit(1)
+				}
+			}
+		}
+		if cmd == nil {
+			cmd = exec.Command(execPath, os.Args[1:]...)
+			cmd.Env = envList
+			cmd.Dir = here
+		}
 		var tailMu sync.Mutex
 		var tail []string
 		pipe := func(r io.Reader) {
@@ -848,9 +953,15 @@ func main() {
 				tailMu.Unlock()
 			}
 		}
-		stdout, _ := cmd.StdoutPipe()
-		stderr, _ := cmd.StderrPipe()
-		err := cmd.Start()
+		var stdout, stderr io.ReadCloser
+		var err error
+		if mem {
+			stdout, stderr = memStdout, memStderr
+		} else {
+			stdout, _ = cmd.StdoutPipe()
+			stderr, _ = cmd.StderrPipe()
+			err = cmd.Start()
+		}
 		code := 1
 		if err != nil {
 			tail = append(tail, "failed to exec "+binPath+": "+err.Error())
@@ -858,7 +969,7 @@ func main() {
 			childMu.Lock()
 			child = cmd
 			childMu.Unlock()
-			if clearCache && downloaded {
+			if !mem && clearCache && downloaded {
 				files := []string{binPath}
 				c := cmd
 				time.AfterFunc(5*time.Second, func() {
