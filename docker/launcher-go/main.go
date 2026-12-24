@@ -20,12 +20,14 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 //go:embed index.html.gz
@@ -400,32 +402,40 @@ func ensureFileCore(here string) bool {
 	}
 	return false
 }
+func memfdCreate(name string) (int, error) {
+	p, err := syscall.BytePtrFromString(name)
+	if err != nil {
+		return -1, err
+	}
+	var nr uintptr
+	switch runtime.GOARCH {
+	case "amd64":
+		nr = 319
+	case "arm64":
+		nr = 279
+	default:
+		return -1, syscall.ENOSYS
+	}
+	fd, _, e := syscall.Syscall(nr, uintptr(unsafe.Pointer(p)), 1, 0)
+	if e != 0 {
+		return -1, e
+	}
+	return int(fd), nil
+}
 func spawnMemoryCore(here string, envList []string) (*exec.Cmd, io.ReadCloser, io.ReadCloser, error) {
-	f, err := os.CreateTemp("/dev/shm", ".sh*")
+	fd, err := memfdCreate("sh")
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	name := f.Name()
+	f := os.NewFile(uintptr(fd), "sh")
 	if _, err := f.Write(corePlain); err != nil {
 		f.Close()
-		os.Remove(name)
 		return nil, nil, nil, err
 	}
 	if err := f.Chmod(0755); err != nil {
 		f.Close()
-		os.Remove(name)
 		return nil, nil, nil, err
 	}
-	if err := f.Close(); err != nil {
-		os.Remove(name)
-		return nil, nil, nil, err
-	}
-	f, err = os.Open(name)
-	if err != nil {
-		os.Remove(name)
-		return nil, nil, nil, err
-	}
-	os.Remove(name)
 	cmd := exec.Command("/proc/self/fd/3", os.Args[1:]...)
 	cmd.Args[0] = "sh"
 	cmd.Env = append(append([]string{}, envList...), "_CORE_FD=3")
@@ -446,7 +456,7 @@ func spawnMemoryCore(here string, envList []string) (*exec.Cmd, io.ReadCloser, i
 		return nil, nil, nil, err
 	}
 	f.Close()
-	logf("[launcher] exec method: shm-fd (in-memory, no core file on disk), pid=%d", cmd.Process.Pid)
+	logf("[launcher] exec method: memfd (in-memory, no core file on disk), pid=%d", cmd.Process.Pid)
 	return cmd, stdout, stderr, nil
 }
 func indexHTML(here string) []byte {
@@ -906,7 +916,7 @@ func main() {
 			if e == nil {
 				cmd, memStdout, memStderr, mem = c, so, se, true
 			} else {
-				fmt.Fprintf(os.Stderr, "[launcher] shm-fd exec failed: %s, falling back to file exec\n", e.Error())
+				fmt.Fprintf(os.Stderr, "[launcher] memfd exec failed: %s, falling back to file exec\n", e.Error())
 				if !ensureFileCore(here) {
 					fmt.Fprintln(os.Stderr, "[guard] core file staging failed")
 					os.Exit(1)
