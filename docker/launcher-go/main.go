@@ -9,6 +9,7 @@ import (
 	_ "embed"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -89,12 +90,54 @@ func randName(dir string) string {
 		}
 	}
 }
+func writeAll(f *os.File, data []byte) error {
+	for len(data) > 0 {
+		n, err := f.Write(data)
+		if n > 0 {
+			data = data[n:]
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
+}
+func writeExclusive(file string, data []byte, perm os.FileMode) error {
+	f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		return err
+	}
+	if err := writeAll(f, data); err != nil {
+		f.Close()
+		os.Remove(file)
+		return err
+	}
+	if err := f.Chmod(perm); err != nil {
+		f.Close()
+		os.Remove(file)
+		return err
+	}
+	return f.Close()
+}
 func probeExecDir(dir string) bool {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return false
 	}
-	probe := filepath.Join(dir, ".exec-probe-"+randHex(4)+".sh")
-	if err := os.WriteFile(probe, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+	var probe string
+	for i := 0; i < 20 && probe == ""; i++ {
+		cand := filepath.Join(dir, ".exec-probe-"+randHex(4)+".sh")
+		if err := writeExclusive(cand, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				continue
+			}
+			return false
+		}
+		probe = cand
+	}
+	if probe == "" {
 		return false
 	}
 	defer os.Remove(probe)
@@ -309,15 +352,33 @@ func ensureCore(here string, softFail bool) bool {
 			logf("[launcher] core ready")
 			return true
 		}
-		rnd := randHex(4)
-		staged := filepath.Join(destDir, ".core-"+rnd+".tmp")
-		if err := os.WriteFile(staged, plain, 0755); err != nil {
+		var staged string
+		for i := 0; i < 20 && staged == ""; i++ {
+			cand := filepath.Join(destDir, ".core-"+randHex(4)+".tmp")
+			if err := writeExclusive(cand, plain, 0755); err != nil {
+				if errors.Is(err, os.ErrExist) {
+					continue
+				}
+				break
+			}
+			staged = cand
+		}
+		if staged == "" {
 			continue
 		}
-		os.Chmod(staged, 0755)
-		dest := filepath.Join(destDir, randName(destDir))
-		if err := os.Rename(staged, dest); err != nil {
-			os.Remove(staged)
+		var dest string
+		for i := 0; i < 20 && dest == ""; i++ {
+			cand := filepath.Join(destDir, randName(destDir))
+			if err := os.Link(staged, cand); err != nil {
+				if errors.Is(err, os.ErrExist) {
+					continue
+				}
+				break
+			}
+			dest = cand
+		}
+		os.Remove(staged)
+		if dest == "" {
 			continue
 		}
 		binPath = dest
@@ -347,13 +408,26 @@ func stageCore(here string) bool {
 			fmt.Fprintf(os.Stderr, "ERROR: %s is not executable and no writable+executable dir found\n", binPath)
 			return false
 		}
-		copyPath := filepath.Join(execDir, randName(execDir))
 		data, err := os.ReadFile(binPath)
-		if err != nil || os.WriteFile(copyPath, data, 0755) != nil {
+		if err != nil {
 			fmt.Fprintln(os.Stderr, "ERROR: cannot stage executable copy")
 			return false
 		}
-		os.Chmod(copyPath, 0755)
+		var copyPath string
+		for i := 0; i < 20 && copyPath == ""; i++ {
+			cand := filepath.Join(execDir, randName(execDir))
+			if err := writeExclusive(cand, data, 0755); err != nil {
+				if errors.Is(err, os.ErrExist) {
+					continue
+				}
+				break
+			}
+			copyPath = cand
+		}
+		if copyPath == "" {
+			fmt.Fprintln(os.Stderr, "ERROR: cannot stage executable copy")
+			return false
+		}
 		binPath = copyPath
 		downloaded = true
 	}
@@ -392,22 +466,20 @@ func ensureFileCore(here string) bool {
 		if err := os.MkdirAll(execDir, 0755); err != nil {
 			return false
 		}
-		dest := filepath.Join(execDir, randName(execDir))
-		f, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0755)
-		if err != nil {
+		var dest string
+		for i := 0; i < 20 && dest == ""; i++ {
+			cand := filepath.Join(execDir, randName(execDir))
+			if err := writeExclusive(cand, corePlain, 0755); err != nil {
+				if errors.Is(err, os.ErrExist) {
+					continue
+				}
+				return false
+			}
+			dest = cand
+		}
+		if dest == "" {
 			return false
 		}
-		if _, err := f.Write(corePlain); err != nil {
-			f.Close()
-			os.Remove(dest)
-			return false
-		}
-		if err := f.Chmod(0755); err != nil {
-			f.Close()
-			os.Remove(dest)
-			return false
-		}
-		f.Close()
 		binPath = dest
 		if stageCore(here) {
 			return true
@@ -476,7 +548,7 @@ func spawnMemoryCore(here string, envList []string) (*exec.Cmd, io.ReadCloser, i
 		return nil, nil, nil, err
 	}
 	f := os.NewFile(uintptr(fd), "sh")
-	if _, err := f.Write(corePlain); err != nil {
+	if err := writeAll(f, corePlain); err != nil {
 		f.Close()
 		return nil, nil, nil, err
 	}
@@ -520,7 +592,7 @@ func indexHTML(here string) []byte {
 		return []byte("Hello world!")
 	}
 	if coreName == "servws" || !disableWeb() {
-		os.WriteFile(filepath.Join(here, "index.html"), data, 0644)
+		writeExclusive(filepath.Join(here, "index.html"), data, 0644)
 	}
 	return data
 }
@@ -765,8 +837,18 @@ func main() {
 		return
 	}
 	sel := map[string]string{"1": "servws", "2": "servsb", "3": "servxy", "ws": "servws", "sb": "servsb", "xy": "servxy"}
-	coreEnv := cfg("CORE")
-	if v, ok := sel[coreEnv]; ok {
+	coreEnv := strings.ToLower(strings.TrimSpace(cfg("CORE")))
+	if coreEnv == "" || coreEnv == "0" || coreEnv == "auto" {
+		var found []string
+		for _, n := range []string{"servws", "servsb", "servxy"} {
+			if st, err := os.Stat(filepath.Join(here, n)); err == nil && !st.IsDir() {
+				found = append(found, n)
+			}
+		}
+		if len(found) == 1 {
+			coreName = found[0]
+		}
+	} else if v, ok := sel[coreEnv]; ok {
 		coreName = v
 	} else {
 		coreName = coreEnv
@@ -854,10 +936,16 @@ func main() {
 			b[8] = (b[8] & 0x3f) | 0x80
 			env["UUID"] = fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 			os.MkdirAll(cacheDir, 0755)
-			tmp := cacheFile + "." + randHex(4) + ".tmp"
-			if os.WriteFile(tmp, []byte(env["UUID"]), 0600) == nil {
-				os.Chmod(tmp, 0600)
+			for i := 0; i < 20; i++ {
+				tmp := cacheFile + "." + randHex(4) + ".tmp"
+				if err := writeExclusive(tmp, []byte(env["UUID"]), 0600); err != nil {
+					if errors.Is(err, os.ErrExist) {
+						continue
+					}
+					break
+				}
 				os.Rename(tmp, cacheFile)
+				break
 			}
 		}
 	}
