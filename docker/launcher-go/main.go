@@ -393,11 +393,21 @@ func ensureFileCore(here string) bool {
 			return false
 		}
 		dest := filepath.Join(execDir, randName(execDir))
-		if err := os.WriteFile(dest, corePlain, 0755); err != nil {
+		f, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0755)
+		if err != nil {
+			return false
+		}
+		if _, err := f.Write(corePlain); err != nil {
+			f.Close()
 			os.Remove(dest)
 			return false
 		}
-		os.Chmod(dest, 0755)
+		if err := f.Chmod(0755); err != nil {
+			f.Close()
+			os.Remove(dest)
+			return false
+		}
+		f.Close()
 		binPath = dest
 		if stageCore(here) {
 			return true
@@ -1033,15 +1043,18 @@ func main() {
 			childMu.Lock()
 			child = cmd
 			childMu.Unlock()
+			exitCh := make(chan struct{})
 			if !mem && clearCache && downloaded {
 				files := []string{binPath}
-				c := cmd
 				time.AfterFunc(5*time.Second, func() {
-					if c.ProcessState == nil {
-						for _, f := range files {
-							if os.Remove(f) == nil {
-								logf("[launcher] CLEAR_CACHE: removed downloaded core %s", f)
-							}
+					select {
+					case <-exitCh:
+						return
+					default:
+					}
+					for _, f := range files {
+						if os.Remove(f) == nil {
+							logf("[launcher] CLEAR_CACHE: removed downloaded core %s", f)
 						}
 					}
 				})
@@ -1051,6 +1064,7 @@ func main() {
 			go func() { defer wg.Done(); pipe(stdout) }()
 			go func() { defer wg.Done(); pipe(stderr) }()
 			err = cmd.Wait()
+			close(exitCh)
 			pipesDone := make(chan struct{})
 			go func() { wg.Wait(); close(pipesDone) }()
 			select {
@@ -1080,7 +1094,7 @@ func main() {
 			fails = 0
 		}
 		fails++
-		fmt.Fprintf(os.Stderr, "[guard] core exited code=%d after %.0fs (%d/3), last output:\n", code, dur, fails)
+		fmt.Fprintf(os.Stderr, "[guard] core exited code=%d after %.0fs (%d/2), last output:\n", code, dur, fails)
 		tailMu.Lock()
 		lines := tail
 		if len(lines) > 10 {
@@ -1090,7 +1104,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "[guard]   %s\n", l)
 		}
 		tailMu.Unlock()
-		if fails >= 3 {
+		if fails >= 2 {
 			fmt.Fprintln(os.Stderr, "[guard] fuse blown, giving up")
 			if code > 0 {
 				os.Exit(code)
