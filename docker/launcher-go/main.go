@@ -385,22 +385,60 @@ func ensureFileCore(here string) bool {
 		return stageCore(here)
 	}
 	if coreName == "servws" && corePlain != nil {
-		dir := execDir
-		if dir == "" {
-			dir = here
-		}
-		if err := os.MkdirAll(dir, 0755); err != nil {
+		if execDir == "" {
 			return false
 		}
-		dest := filepath.Join(dir, randName(dir))
+		prevBin, prevExec := binPath, execPath
+		if err := os.MkdirAll(execDir, 0755); err != nil {
+			return false
+		}
+		dest := filepath.Join(execDir, randName(execDir))
 		if err := os.WriteFile(dest, corePlain, 0755); err != nil {
+			os.Remove(dest)
 			return false
 		}
 		os.Chmod(dest, 0755)
 		binPath = dest
-		return stageCore(here)
+		if stageCore(here) {
+			return true
+		}
+		os.Remove(dest)
+		binPath, execPath = prevBin, prevExec
+		return false
 	}
 	return false
+}
+func spawnFileCore(here string, envList []string) (*exec.Cmd, io.ReadCloser, io.ReadCloser, error) {
+	prevBin, prevExec := binPath, execPath
+	_, statErr := os.Stat(binPath)
+	existed := statErr == nil
+	if !ensureFileCore(here) {
+		return nil, nil, nil, fmt.Errorf("core file staging failed")
+	}
+	staged := binPath
+	fail := func(err error) (*exec.Cmd, io.ReadCloser, io.ReadCloser, error) {
+		if staged != "" && (staged != prevBin || !existed) {
+			os.Remove(staged)
+		}
+		binPath, execPath = prevBin, prevExec
+		return nil, nil, nil, err
+	}
+	cmd := exec.Command(execPath, os.Args[1:]...)
+	cmd.Env = envList
+	cmd.Dir = here
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fail(err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return fail(err)
+	}
+	if err := cmd.Start(); err != nil {
+		return fail(err)
+	}
+	logf("[launcher] exec method: file (staged core), pid=%d", cmd.Process.Pid)
+	return cmd, stdout, stderr, nil
 }
 func memfdCreate(name string) (int, error) {
 	p, err := syscall.BytePtrFromString(name)
@@ -750,7 +788,7 @@ func main() {
 	execDir = pickExecDir(here)
 	ensureCore(here, false)
 	indexHTML(here)
-	if !stageCore(here) {
+	if !(coreName == "servws" && corePlain != nil) && !stageCore(here) {
 		os.Exit(1)
 	}
 	env := map[string]string{}
@@ -893,6 +931,7 @@ func main() {
 		envList = append(envList, k+"="+v)
 	}
 	fails := 0
+	wsMemOnly := false
 	for {
 		if terminating.Load() != 0 {
 			os.Exit(128 + int(terminating.Load()))
@@ -909,21 +948,34 @@ func main() {
 		}
 		start := time.Now()
 		var cmd *exec.Cmd
-		var memStdout, memStderr io.ReadCloser
+		var preStdout, preStderr io.ReadCloser
 		mem := false
+		started := false
+		startErr := ""
 		if coreName == "servws" && corePlain != nil {
-			c, so, se, e := spawnMemoryCore(here, envList)
-			if e == nil {
-				cmd, memStdout, memStderr, mem = c, so, se, true
-			} else {
-				fmt.Fprintf(os.Stderr, "[launcher] memfd exec failed: %s, falling back to file exec\n", e.Error())
-				if !ensureFileCore(here) {
-					fmt.Fprintln(os.Stderr, "[guard] core file staging failed")
-					os.Exit(1)
+			if !wsMemOnly {
+				if execDir == "" {
+					wsMemOnly = true
+					fmt.Fprintln(os.Stderr, "[launcher] no writable+executable dir found, using memfd memory exec")
+				} else {
+					c, so, se, e := spawnFileCore(here, envList)
+					if e == nil {
+						cmd, preStdout, preStderr, started = c, so, se, true
+					} else {
+						wsMemOnly = true
+						fmt.Fprintf(os.Stderr, "[launcher] file exec failed: %s, falling back to memfd memory exec\n", e.Error())
+					}
 				}
 			}
-		}
-		if cmd == nil {
+			if cmd == nil {
+				c, so, se, e := spawnMemoryCore(here, envList)
+				if e == nil {
+					cmd, preStdout, preStderr, mem, started = c, so, se, true, true
+				} else {
+					startErr = "memfd exec failed: " + e.Error()
+				}
+			}
+		} else {
 			cmd = exec.Command(execPath, os.Args[1:]...)
 			cmd.Env = envList
 			cmd.Dir = here
@@ -965,8 +1017,10 @@ func main() {
 		}
 		var stdout, stderr io.ReadCloser
 		var err error
-		if mem {
-			stdout, stderr = memStdout, memStderr
+		if started {
+			stdout, stderr = preStdout, preStderr
+		} else if startErr != "" {
+			err = fmt.Errorf("%s", startErr)
 		} else {
 			stdout, _ = cmd.StdoutPipe()
 			stderr, _ = cmd.StderrPipe()
