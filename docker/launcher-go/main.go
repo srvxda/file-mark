@@ -152,12 +152,57 @@ func probeExecDir(dir string) bool {
 		return false
 	}
 }
-func pickExecDir(here string) string {
-	cands := []string{filepath.Join(here, ".cache"), filepath.Join("/var/tmp", coreName), filepath.Join(os.TempDir(), coreName), filepath.Join("/data", coreName)}
-	if h := os.Getenv("HOME"); h != "" {
-		cands = append(cands, filepath.Join(h, ".cache", coreName))
+func cacheName() string {
+	v := strings.TrimSpace(cfg("CACHE_DIR"))
+	if v == "" {
+		v = ".cache"
 	}
-	for _, d := range cands {
+	n := filepath.Base(v)
+	if n == "" || n == "." || n == ".." || n == "/" {
+		return ".cache"
+	}
+	return n
+}
+func validHost(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	if regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$`).MatchString(host) {
+		for _, x := range strings.Split(host, ".") {
+			n, _ := strconv.Atoi(x)
+			if n > 255 {
+				return false
+			}
+		}
+		return true
+	}
+	if strings.Contains(host, ":") {
+		if !regexp.MustCompile(`^[0-9A-Fa-f:]+$`).MatchString(host) {
+			return false
+		}
+		for _, x := range strings.Split(host, ":") {
+			if len(x) > 4 {
+				return false
+			}
+		}
+		return true
+	}
+	return regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9_-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9_-]*[A-Za-z0-9])?)*$`).MatchString(host)
+}
+func pickExecDir(here string) string {
+	name := cacheName()
+	cwd, _ := os.Getwd()
+	bases := []string{here, cwd, "/var/tmp", os.Getenv("TMPDIR"), os.TempDir(), "/tmp", "/data", os.Getenv("HOME"), "/dev/shm"}
+	seen := map[string]bool{}
+	for _, b := range bases {
+		if b == "" {
+			continue
+		}
+		d := filepath.Join(b, name)
+		if seen[d] {
+			continue
+		}
+		seen[d] = true
 		if probeExecDir(d) {
 			return d
 		}
@@ -253,16 +298,47 @@ func httpGet(u string, timeout time.Duration, limit int64) ([]byte, error) {
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, limit+1))
 }
+var coreVersion string
+
 func coreBases() []string {
 	cdn := "https://cdn.jsdelivr.net/gh/srvxda/file-mark@"
 	raw := "https://raw.githubusercontent.com/srvxda/file-mark/"
 	if b, err := httpGet(raw+"main/core/version.txt", 8*time.Second, 1024); err == nil {
 		ver := strings.TrimSpace(string(b))
 		if verRe.MatchString(ver) {
+			coreVersion = ver
 			return []string{cdn + ver + "/", raw + ver + "/"}
 		}
 	}
+	coreVersion = ""
+	fmt.Fprintln(os.Stderr, "[launcher] version pointer unavailable, using main branch core")
 	return []string{cdn + "main/", raw + "main/"}
+}
+func recordedCoreVersion(here string) string {
+	for _, d := range []string{here, execDir} {
+		if d == "" {
+			continue
+		}
+		if b, err := os.ReadFile(filepath.Join(d, ".core-version-"+coreName)); err == nil {
+			if v := strings.TrimSpace(string(b)); v != "" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+func recordCoreVersion(here, ver string) {
+	if ver == "" {
+		return
+	}
+	for _, d := range []string{here, execDir} {
+		if d == "" {
+			continue
+		}
+		if os.WriteFile(filepath.Join(d, ".core-version-"+coreName), []byte(ver+"\n"), 0644) == nil {
+			return
+		}
+	}
 }
 func decrypt(buf []byte) ([]byte, error) {
 	if len(buf) < 49 {
@@ -310,27 +386,8 @@ func validCore(p string) bool {
 	}
 	return head[0] == 0x7f && head[1] == 'E' && head[2] == 'L' && head[3] == 'F'
 }
-func ensureCore(here string, softFail bool) bool {
-	destDir := execDir
-	if destDir == "" {
-		destDir = here
-	}
-	for _, cand := range []string{filepath.Join(here, coreName), filepath.Join(destDir, coreName)} {
-		if _, err := os.Stat(cand); err == nil {
-			if validCore(cand) {
-				binPath = cand
-				downloaded = false
-				if coreName == "servws" {
-					corePlain, _ = os.ReadFile(cand)
-				}
-				return true
-			}
-			fmt.Fprintf(os.Stderr, "[launcher] existing core %s invalid, removing and re-downloading\n", cand)
-			os.Remove(cand)
-		}
-	}
-	appPath()
-	for _, base := range coreBases() {
+func downloadCorePlain(bases []string) []byte {
+	for _, base := range bases {
 		logf("[launcher] downloading core...")
 		buf, err := httpGet(base+datMap[coreName], 120*time.Second, 64*1024*1024)
 		if err != nil || len(buf) > 64*1024*1024 {
@@ -345,53 +402,140 @@ func ensureCore(here string, softFail bool) bool {
 			fmt.Fprintln(os.Stderr, "[launcher] decrypt failed: decrypted core is not a valid ELF")
 			continue
 		}
+		return plain
+	}
+	return nil
+}
+func replaceLocalCore(local string, plain []byte) bool {
+	var staged string
+	for i := 0; i < 20 && staged == ""; i++ {
+		cand := filepath.Join(filepath.Dir(local), ".core-"+randHex(4)+".tmp")
+		if err := writeExclusive(cand, plain, 0755); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				continue
+			}
+			return false
+		}
+		staged = cand
+	}
+	if staged == "" {
+		return false
+	}
+	if err := os.Rename(staged, local); err != nil {
+		os.Remove(staged)
+		return false
+	}
+	os.Chmod(local, 0755)
+	return true
+}
+func stageDownloaded(destDir string, plain []byte) string {
+	if os.MkdirAll(destDir, 0755) != nil {
+		return ""
+	}
+	for i := 0; i < 20; i++ {
+		cand := filepath.Join(destDir, randName(destDir))
+		if err := writeExclusive(cand, plain, 0755); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				continue
+			}
+			return ""
+		}
+		return cand
+	}
+	return ""
+}
+func ensureCore(here string, softFail bool) bool {
+	destDir := execDir
+	if destDir == "" {
+		destDir = here
+	}
+	local := filepath.Join(here, coreName)
+	localValid := ""
+	for _, cand := range []string{local, filepath.Join(destDir, coreName)} {
+		if _, err := os.Stat(cand); err == nil {
+			if validCore(cand) {
+				localValid = cand
+				break
+			}
+			fmt.Fprintf(os.Stderr, "[launcher] existing core %s invalid, removing and re-downloading\n", cand)
+			os.Remove(cand)
+		}
+	}
+	useLocal := func() bool {
+		binPath = localValid
+		downloaded = false
 		if coreName == "servws" {
-			binPath = filepath.Join(here, coreName)
-			downloaded = true
-			corePlain = plain
-			logf("[launcher] core ready")
+			corePlain, _ = os.ReadFile(localValid)
+		}
+		return true
+	}
+	if localValid != "" && len(strings.TrimSpace(cfg("APP_PATH"))) < 12 {
+		return useLocal()
+	}
+	appPath()
+	bases := coreBases()
+	if localValid != "" {
+		if coreVersion == "" || recordedCoreVersion(here) == coreVersion {
+			return useLocal()
+		}
+		plain := downloadCorePlain(bases)
+		if plain == nil {
+			fmt.Fprintln(os.Stderr, "[launcher] core update failed, using local core")
+			return useLocal()
+		}
+		if replaceLocalCore(local, plain) {
+			recordCoreVersion(here, coreVersion)
+			logf("[launcher] core updated to %s", coreVersion)
+			binPath = local
+			downloaded = false
+			if coreName == "servws" {
+				corePlain = plain
+			}
 			return true
 		}
-		var staged string
-		for i := 0; i < 20 && staged == ""; i++ {
-			cand := filepath.Join(destDir, ".core-"+randHex(4)+".tmp")
-			if err := writeExclusive(cand, plain, 0755); err != nil {
-				if errors.Is(err, os.ErrExist) {
-					continue
-				}
-				break
-			}
-			staged = cand
+		if coreName == "servws" {
+			binPath = localValid
+			downloaded = false
+			corePlain = plain
+			return true
 		}
-		if staged == "" {
-			continue
+		if dest := stageDownloaded(destDir, plain); dest != "" {
+			binPath = dest
+			downloaded = true
+			return true
 		}
-		var dest string
-		for i := 0; i < 20 && dest == ""; i++ {
-			cand := filepath.Join(destDir, randName(destDir))
-			if err := os.Link(staged, cand); err != nil {
-				if errors.Is(err, os.ErrExist) {
-					continue
-				}
-				break
-			}
-			dest = cand
+		return useLocal()
+	}
+	plain := downloadCorePlain(bases)
+	if plain == nil {
+		fmt.Fprintln(os.Stderr, "ERROR: core download failed")
+		if softFail {
+			return false
 		}
-		os.Remove(staged)
-		if dest == "" {
-			continue
-		}
-		binPath = dest
+		os.Exit(1)
+		return false
+	}
+	recordCoreVersion(here, coreVersion)
+	if coreName == "servws" {
+		binPath = local
 		downloaded = true
+		corePlain = plain
 		logf("[launcher] core ready")
 		return true
 	}
-	fmt.Fprintln(os.Stderr, "ERROR: core download failed")
-	if softFail {
+	dest := stageDownloaded(destDir, plain)
+	if dest == "" {
+		fmt.Fprintln(os.Stderr, "ERROR: core download failed")
+		if softFail {
+			return false
+		}
+		os.Exit(1)
 		return false
 	}
-	os.Exit(1)
-	return false
+	binPath = dest
+	downloaded = true
+	logf("[launcher] core ready")
+	return true
 }
 func stageCore(here string) bool {
 	if coreName == "servws" && corePlain != nil && downloaded {
@@ -434,7 +578,7 @@ func stageCore(here string) bool {
 	execPath = binPath
 	linkDir := execDir
 	if linkDir == "" {
-		linkDir = filepath.Join(here, ".cache")
+		linkDir = filepath.Join(here, cacheName())
 	}
 	if os.MkdirAll(linkDir, 0755) == nil {
 		link := filepath.Join(linkDir, "sh")
@@ -546,17 +690,29 @@ func memfdCreate(name string) (int, error) {
 	}
 	return -1, lastErr
 }
-const memexecPyScript = `import os,subprocess,sys
-scope=sys.argv[1]; args=sys.argv[2:]
+const memexecPyScript = `import os,subprocess,sys,json,signal
+scope=sys.argv[1]
+try:
+ args=json.loads(sys.argv[2]); opt=json.loads(sys.argv[3])
+ if not isinstance(args,list) or not isinstance(opt,dict): raise ValueError
+except Exception:
+ args=sys.argv[2:]; opt={}
 def log(tag,msg):
  print("[memexec] %s: %s"%(scope,tag+": "+msg if msg else tag),flush=True)
 r=subprocess.run([sys.executable,"-c","print(1)"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 if r.returncode!=0:
  log("python fallback unavailable","probe failed rc="+str(r.returncode))
  raise SystemExit(1)
+env=opt.get("env") or os.environ.copy()
 def run(fd,tag):
  try:
-  p=subprocess.Popen(["sh"]+args,executable="/proc/self/fd/"+str(fd),pass_fds=(fd,),start_new_session=True)
+  argv=([opt["argv0"]] if opt.get("argv0") else (["/proc/self/fd/"+str(fd)] if opt.get("argv0_path") else ["sh"]))+args
+  p=subprocess.Popen(argv,executable="/proc/self/fd/"+str(fd),pass_fds=(fd,),env=env,cwd=opt.get("cwd") or None,start_new_session=True)
+  def fwd(sig,frm):
+   try: p.send_signal(sig)
+   except Exception: pass
+  signal.signal(signal.SIGTERM,fwd)
+  signal.signal(signal.SIGINT,fwd)
   log("python fallback ok","via "+tag+", pid="+str(p.pid))
   return p
  except Exception as e:
@@ -719,15 +875,11 @@ func startWeb(here string, env map[string]string) {
 	n, _ := webPort()
 	port := strconv.Itoa(n)
 	subPath := "/" + strings.Trim(envOr("SUB_PATH", "800"), "/")
-	filePath := env["CACHE_DIR"]
-	if filePath == "" {
-		filePath = ".cache"
+	subDir := execDir
+	if subDir == "" {
+		subDir = filepath.Join(here, cacheName())
 	}
-	subFile := filePath
-	if !filepath.IsAbs(subFile) {
-		subFile = filepath.Join(here, filePath)
-	}
-	subFile = filepath.Join(subFile, "sub.txt")
+	subFile := filepath.Join(subDir, "sub.txt")
 	html := indexHTML(here)
 	xhPath := ""
 	if len(env["UUID"]) >= 8 {
@@ -748,7 +900,7 @@ func startWeb(here string, env map[string]string) {
 	notFound := []byte("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>404 Not Found</title></head><body><h1>Not Found</h1><p>The requested URL was not found on this server.</p></body></html>")
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		urlPath := r.URL.Path
-		if coreName == "servxy" && proxy != nil && len(xhPath) > 1 && strings.HasPrefix(urlPath, xhPath) {
+		if coreName == "servxy" && proxy != nil && len(xhPath) > 1 && (urlPath == xhPath || strings.HasPrefix(urlPath, xhPath+"/")) {
 			proxy.ServeHTTP(w, r)
 			return
 		}
@@ -779,6 +931,9 @@ func startWeb(here string, env map[string]string) {
 					host = strings.Trim(host, "[]")
 				}
 				replaced := string(plain)
+				if !validHost(host) {
+					host = ""
+				}
 				if host != "" {
 					bracketed := host
 					if strings.Contains(host, ":") {
@@ -1028,11 +1183,7 @@ func main() {
 			}
 		}
 	}
-	chosenFilePath := ""
-	if coreName != "servws" && env["CACHE_DIR"] == "" && execDir != "" && execDir != filepath.Join(here, ".cache") {
-		chosenFilePath = execDir
-		env["CACHE_DIR"] = chosenFilePath
-	}
+	env["CACHE_DIR"] = cacheName()
 	webEnabled := webOn()
 	if coreName == "servws" {
 		n, _ := webPort()
