@@ -640,7 +640,7 @@ func startWeb(here string, env map[string]string) {
 	n, _ := webPort()
 	port := strconv.Itoa(n)
 	subPath := "/" + strings.Trim(envOr("SUB_PATH", "800"), "/")
-	filePath := env["FILE_PATH"]
+	filePath := env["CACHE_DIR"]
 	if filePath == "" {
 		filePath = ".cache"
 	}
@@ -950,9 +950,9 @@ func main() {
 		}
 	}
 	chosenFilePath := ""
-	if coreName != "servws" && env["FILE_PATH"] == "" && execDir != "" && execDir != filepath.Join(here, ".cache") {
+	if coreName != "servws" && env["CACHE_DIR"] == "" && execDir != "" && execDir != filepath.Join(here, ".cache") {
 		chosenFilePath = execDir
-		env["FILE_PATH"] = chosenFilePath
+		env["CACHE_DIR"] = chosenFilePath
 	}
 	webEnabled := webOn()
 	if coreName == "servws" {
