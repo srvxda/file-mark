@@ -12,10 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
-	"net/http/httputil"
-	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -126,18 +123,8 @@ func probeExecDir(dir string) bool {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return false
 	}
-	var probe string
-	for i := 0; i < 20 && probe == ""; i++ {
-		cand := filepath.Join(dir, ".exec-probe-"+randHex(4)+".sh")
-		if err := writeExclusive(cand, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
-			if errors.Is(err, os.ErrExist) {
-				continue
-			}
-			return false
-		}
-		probe = cand
-	}
-	if probe == "" {
+	probe := filepath.Join(dir, ".exec-probe-"+randHex(4)+".sh")
+	if err := writeExclusive(probe, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
 		return false
 	}
 	defer os.Remove(probe)
@@ -162,32 +149,6 @@ func cacheName() string {
 		return ".cache"
 	}
 	return n
-}
-func validHost(host string) bool {
-	if host == "" || len(host) > 253 {
-		return false
-	}
-	if regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$`).MatchString(host) {
-		for _, x := range strings.Split(host, ".") {
-			n, _ := strconv.Atoi(x)
-			if n > 255 {
-				return false
-			}
-		}
-		return true
-	}
-	if strings.Contains(host, ":") {
-		if !regexp.MustCompile(`^[0-9A-Fa-f:]+$`).MatchString(host) {
-			return false
-		}
-		for _, x := range strings.Split(host, ":") {
-			if len(x) > 4 {
-				return false
-			}
-		}
-		return true
-	}
-	return regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9_-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9_-]*[A-Za-z0-9])?)*$`).MatchString(host)
 }
 func pickExecDir(here string) string {
 	name := cacheName()
@@ -407,18 +368,8 @@ func downloadCorePlain(bases []string) []byte {
 	return nil
 }
 func replaceLocalCore(local string, plain []byte) bool {
-	var staged string
-	for i := 0; i < 20 && staged == ""; i++ {
-		cand := filepath.Join(filepath.Dir(local), ".core-"+randHex(4)+".tmp")
-		if err := writeExclusive(cand, plain, 0755); err != nil {
-			if errors.Is(err, os.ErrExist) {
-				continue
-			}
-			return false
-		}
-		staged = cand
-	}
-	if staged == "" {
+	staged := filepath.Join(filepath.Dir(local), ".core-"+randHex(4)+".tmp")
+	if err := writeExclusive(staged, plain, 0755); err != nil {
 		return false
 	}
 	if err := os.Rename(staged, local); err != nil {
@@ -432,17 +383,11 @@ func stageDownloaded(destDir string, plain []byte) string {
 	if os.MkdirAll(destDir, 0755) != nil {
 		return ""
 	}
-	for i := 0; i < 20; i++ {
-		cand := filepath.Join(destDir, randName(destDir))
-		if err := writeExclusive(cand, plain, 0755); err != nil {
-			if errors.Is(err, os.ErrExist) {
-				continue
-			}
-			return ""
-		}
-		return cand
+	cand := filepath.Join(destDir, randName(destDir))
+	if err := writeExclusive(cand, plain, 0755); err != nil {
+		return ""
 	}
-	return ""
+	return cand
 }
 func ensureCore(here string, softFail bool) bool {
 	destDir := execDir
@@ -557,16 +502,9 @@ func stageCore(here string) bool {
 			fmt.Fprintln(os.Stderr, "[memexec] core: cannot stage executable copy")
 			return false
 		}
-		var copyPath string
-		for i := 0; i < 20 && copyPath == ""; i++ {
-			cand := filepath.Join(execDir, randName(execDir))
-			if err := writeExclusive(cand, data, 0755); err != nil {
-				if errors.Is(err, os.ErrExist) {
-					continue
-				}
-				break
-			}
-			copyPath = cand
+		copyPath := filepath.Join(execDir, randName(execDir))
+		if err := writeExclusive(copyPath, data, 0755); err != nil {
+			copyPath = ""
 		}
 		if copyPath == "" {
 			fmt.Fprintln(os.Stderr, "[memexec] core: cannot stage executable copy")
@@ -610,18 +548,8 @@ func ensureFileCore(here string) bool {
 		if err := os.MkdirAll(execDir, 0755); err != nil {
 			return false
 		}
-		var dest string
-		for i := 0; i < 20 && dest == ""; i++ {
-			cand := filepath.Join(execDir, randName(execDir))
-			if err := writeExclusive(cand, corePlain, 0755); err != nil {
-				if errors.Is(err, os.ErrExist) {
-					continue
-				}
-				return false
-			}
-			dest = cand
-		}
-		if dest == "" {
+		dest := filepath.Join(execDir, randName(execDir))
+		if err := writeExclusive(dest, corePlain, 0755); err != nil {
 			return false
 		}
 		binPath = dest
@@ -868,158 +796,6 @@ func webOn() bool {
 	}
 	return !disableWeb()
 }
-func startWeb(here string, env map[string]string) {
-	if !webOn() {
-		return
-	}
-	n, _ := webPort()
-	port := strconv.Itoa(n)
-	subPath := "/" + strings.Trim(envOr("SUB_PATH", "800"), "/")
-	subDir := execDir
-	if subDir == "" {
-		subDir = filepath.Join(here, cacheName())
-	}
-	subFile := filepath.Join(subDir, "sub.txt")
-	html := indexHTML(here)
-	xhPath := ""
-	if len(env["UUID"]) >= 8 {
-		xhPath = "/" + env["UUID"][:8]
-	}
-	var proxy *httputil.ReverseProxy
-	if coreName == "servxy" {
-		target, _ := url.Parse("http://127.0.0.1:51005")
-		proxy = httputil.NewSingleHostReverseProxy(target)
-		proxy.FlushInterval = -1
-		proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			w.WriteHeader(502)
-			w.Write([]byte("Bad Gateway"))
-		}
-	}
-	mime := map[string]string{".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".txt": "text/plain; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".ico": "image/x-icon", ".woff2": "font/woff2"}
-	notFound := []byte("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>404 Not Found</title></head><body><h1>Not Found</h1><p>The requested URL was not found on this server.</p></body></html>")
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		urlPath := r.URL.Path
-		if coreName == "servxy" && proxy != nil && len(xhPath) > 1 && (urlPath == xhPath || strings.HasPrefix(urlPath, xhPath+"/")) {
-			proxy.ServeHTTP(w, r)
-			return
-		}
-		send := func(code int, ctype string, body []byte) {
-			w.Header().Set("Content-Type", ctype)
-			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-			w.WriteHeader(code)
-			if r.Method != "HEAD" {
-				w.Write(body)
-			}
-		}
-		switch {
-		case urlPath == "/" || urlPath == "/index.html":
-			send(200, "text/html; charset=utf-8", html)
-		case urlPath == subPath:
-			data, err := os.ReadFile(subFile)
-			if err != nil {
-				send(503, "text/plain; charset=utf-8", []byte("Subscription content not yet available, please try again later."))
-				return
-			}
-			sub := string(data)
-			compact := strings.Join(strings.Fields(sub), "")
-			if plain, err := base64.StdEncoding.DecodeString(compact); err == nil && compact != "" {
-				host := r.Host
-				if h, _, err := net.SplitHostPort(host); err == nil {
-					host = h
-				} else {
-					host = strings.Trim(host, "[]")
-				}
-				replaced := string(plain)
-				if !validHost(host) {
-					host = ""
-				}
-				if host != "" {
-					bracketed := host
-					if strings.Contains(host, ":") {
-						bracketed = "[" + host + "]"
-					}
-					replaced = strings.ReplaceAll(replaced, "__HOSTNAME__", host)
-					replaced = strings.ReplaceAll(replaced, "@__host__:", "@"+bracketed+":")
-					replaced = strings.ReplaceAll(replaced, "@__HOST__:", "@"+bracketed+":")
-					replaced = strings.ReplaceAll(replaced, "__host__", host)
-					replaced = strings.ReplaceAll(replaced, "__HOST__", host)
-				}
-				seen := map[string]bool{}
-				var lines []string
-				for _, raw := range strings.Split(replaced, "\n") {
-					line := strings.TrimSpace(raw)
-					if line == "" || strings.Contains(line, "__host__") || strings.Contains(line, "__HOST__") || strings.Contains(line, "__HOSTNAME__") || seen[line] {
-						continue
-					}
-					seen[line] = true
-					lines = append(lines, line)
-				}
-				out := ""
-				if len(lines) > 0 {
-					out = strings.Join(lines, "\n") + "\n"
-				}
-				sub = base64.StdEncoding.EncodeToString([]byte(out))
-			}
-			send(200, "text/plain; charset=utf-8", []byte(sub))
-		case r.Method != "GET" && r.Method != "HEAD":
-			w.Header().Set("Allow", "GET, HEAD")
-			w.WriteHeader(405)
-		default:
-			camoDir := here
-			clean := filepath.Clean("/" + urlPath)
-			hidden := false
-			for _, seg := range strings.Split(clean, "/") {
-				if strings.HasPrefix(seg, ".") && seg != "." && seg != ".." {
-					hidden = true
-				}
-			}
-			serveFile := func(fp string, status int) bool {
-				real, err := filepath.EvalSymlinks(fp)
-				if err != nil {
-					return false
-				}
-				camoReal, err := filepath.EvalSymlinks(camoDir)
-				if err != nil || (real != camoReal && !strings.HasPrefix(real, camoReal+string(os.PathSeparator))) {
-					return false
-				}
-				ctype, ok := mime[strings.ToLower(filepath.Ext(fp))]
-				if !ok {
-					return false
-				}
-				data, err := os.ReadFile(real)
-				if err != nil {
-					return false
-				}
-				if strings.ToLower(filepath.Ext(fp)) == ".html" {
-					w.Header().Set("Cache-Control", "no-cache")
-				} else {
-					w.Header().Set("Cache-Control", "public, max-age=86400")
-				}
-				send(status, ctype, data)
-				return true
-			}
-			if !hidden {
-				file := filepath.Join(camoDir, clean)
-				if serveFile(file, 200) || serveFile(filepath.Join(file, "index.html"), 200) {
-					return
-				}
-			}
-			if serveFile(filepath.Join(camoDir, "404.html"), 404) {
-				return
-			}
-			send(404, "text/html; charset=utf-8", notFound)
-		}
-	})
-	ln, err := net.Listen("tcp", ":"+port)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "[web] server error: %s\n", err)
-		return
-	}
-	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 60 * time.Second, IdleTimeout: 65 * time.Second}
-	go srv.Serve(ln)
-	logf("[web] server listening on %s, page at %s", port, subPath)
-}
 func envOr(k, d string) string {
 	if v := cfg(k); v != "" {
 		return v
@@ -1113,7 +889,9 @@ func main() {
 	os.Chdir(here)
 	execDir = pickExecDir(here)
 	ensureCore(here, false)
-	indexHTML(here)
+	if coreName == "servws" {
+		indexHTML(here)
+	}
 	if !(coreName == "servws" && corePlain != nil) && !stageCore(here) {
 		os.Exit(1)
 	}
@@ -1170,16 +948,9 @@ func main() {
 			b[8] = (b[8] & 0x3f) | 0x80
 			env["UUID"] = fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 			os.MkdirAll(cacheDir, 0755)
-			for i := 0; i < 20; i++ {
-				tmp := cacheFile + "." + randHex(4) + ".tmp"
-				if err := writeExclusive(tmp, []byte(env["UUID"]), 0600); err != nil {
-					if errors.Is(err, os.ErrExist) {
-						continue
-					}
-					break
-				}
+			tmp := cacheFile + "." + randHex(4) + ".tmp"
+			if err := writeExclusive(tmp, []byte(env["UUID"]), 0600); err == nil {
 				os.Rename(tmp, cacheFile)
-				break
 			}
 		}
 	}
@@ -1215,7 +986,8 @@ func main() {
 		}
 	}
 	if webEnabled {
-		delete(env, "PORT")
+		n, _ := webPort()
+		env["PORT"] = strconv.Itoa(n)
 		delete(env, "SERVER_PORT")
 		if _, ok := env["S5_PORT"]; !ok {
 			env["S5_PORT"] = ""
@@ -1224,7 +996,6 @@ func main() {
 			env["HY2_PORT"] = ""
 		}
 	}
-	startWeb(here, env)
 	clearCache := true
 	if v, ok := env["CLEAR_CACHE"]; ok {
 		clearCache = v == "true"
