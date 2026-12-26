@@ -405,12 +405,12 @@ func stageCore(here string) bool {
 	}
 	if !probeExecDir(filepath.Dir(binPath)) {
 		if execDir == "" {
-			fmt.Fprintf(os.Stderr, "ERROR: %s is not executable and no writable+executable dir found\n", binPath)
+			fmt.Fprintln(os.Stderr, "[memexec] core: no writable+executable dir found")
 			return false
 		}
 		data, err := os.ReadFile(binPath)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "ERROR: cannot stage executable copy")
+			fmt.Fprintln(os.Stderr, "[memexec] core: cannot stage executable copy")
 			return false
 		}
 		var copyPath string
@@ -425,7 +425,7 @@ func stageCore(here string) bool {
 			copyPath = cand
 		}
 		if copyPath == "" {
-			fmt.Fprintln(os.Stderr, "ERROR: cannot stage executable copy")
+			fmt.Fprintln(os.Stderr, "[memexec] core: cannot stage executable copy")
 			return false
 		}
 		binPath = copyPath
@@ -519,7 +519,7 @@ func spawnFileCore(here string, envList []string) (*exec.Cmd, io.ReadCloser, io.
 	if err := cmd.Start(); err != nil {
 		return fail(err)
 	}
-	logf("[launcher] exec method: file (staged core), pid=%d", cmd.Process.Pid)
+	logf("[memexec] core: exec method: file, pid=%d", cmd.Process.Pid)
 	return cmd, stdout, stderr, nil
 }
 func memfdCreate(name string) (int, error) {
@@ -536,12 +536,89 @@ func memfdCreate(name string) (int, error) {
 	default:
 		return -1, syscall.ENOSYS
 	}
-	fd, _, e := syscall.Syscall(nr, uintptr(unsafe.Pointer(p)), 1, 0)
-	if e != 0 {
-		return -1, e
+	var lastErr syscall.Errno
+	for _, flags := range []uintptr{1 | 0x10, 1} {
+		fd, _, e := syscall.Syscall(nr, uintptr(unsafe.Pointer(p)), flags, 0)
+		if e == 0 {
+			return int(fd), nil
+		}
+		lastErr = e
 	}
-	return int(fd), nil
+	return -1, lastErr
 }
+const memexecPyScript = `import os,subprocess,sys
+scope=sys.argv[1]; args=sys.argv[2:]
+def log(tag,msg):
+ print("[memexec] %s: %s"%(scope,tag+": "+msg if msg else tag),flush=True)
+r=subprocess.run([sys.executable,"-c","print(1)"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+if r.returncode!=0:
+ log("python fallback unavailable","probe failed rc="+str(r.returncode))
+ raise SystemExit(1)
+def run(fd,tag):
+ try:
+  p=subprocess.Popen(["sh"]+args,executable="/proc/self/fd/"+str(fd),pass_fds=(fd,),start_new_session=True)
+  log("python fallback ok","via "+tag+", pid="+str(p.pid))
+  return p
+ except Exception as e:
+  log("python fallback failed","via "+tag+": "+str(e))
+  return None
+p=run(3,"fd3")
+if p is not None: sys.exit(p.wait())
+fd=None
+for flags in (0x10,0):
+ try:
+  fd=os.memfd_create("memexec",flags)
+  break
+ except Exception: continue
+if fd is None:
+ log("python fallback unavailable","memfd_create unavailable")
+ raise SystemExit(1)
+try:
+ os.lseek(3,0,os.SEEK_SET)
+ while True:
+  b=os.read(3,65536)
+  if not b: break
+  mv=memoryview(b)
+  while mv: mv=mv[os.write(fd,mv):]
+ os.lseek(fd,0,os.SEEK_SET)
+except Exception as e:
+ log("python fallback failed","copy: "+str(e))
+ raise SystemExit(1)
+p=run(fd,"memfd flags="+str(flags))
+if p is not None: sys.exit(p.wait())
+raise SystemExit(1)`
+
+func spawnPythonCore(here string, envList []string, f *os.File) (*exec.Cmd, io.ReadCloser, io.ReadCloser, error) {
+	var bin string
+	for _, b := range []string{"python3", "python"} {
+		if err := exec.Command(b, "-c", "print(1)").Run(); err == nil {
+			bin = b
+			break
+		}
+	}
+	if bin == "" {
+		fmt.Fprintln(os.Stderr, "[memexec] core: python fallback unavailable: no python interpreter")
+		return nil, nil, nil, errors.New("no python interpreter")
+	}
+	args := append([]string{"-c", memexecPyScript, "core"}, os.Args[1:]...)
+	cmd := exec.Command(bin, args...)
+	cmd.Env = append(append([]string{}, envList...), "_CORE_FD=3")
+	cmd.Dir = here
+	cmd.ExtraFiles = []*os.File{f}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, nil, nil, err
+	}
+	return cmd, stdout, stderr, nil
+}
+
 func spawnMemoryCore(here string, envList []string) (*exec.Cmd, io.ReadCloser, io.ReadCloser, error) {
 	fd, err := memfdCreate("sh")
 	if err != nil {
@@ -572,11 +649,13 @@ func spawnMemoryCore(here string, envList []string) (*exec.Cmd, io.ReadCloser, i
 		return nil, nil, nil, err
 	}
 	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "[memexec] core: exec failed: %v\n", err)
+		fb, so, se, ferr := spawnPythonCore(here, envList, f)
 		f.Close()
-		return nil, nil, nil, err
+		return fb, so, se, ferr
 	}
 	f.Close()
-	logf("[launcher] exec method: memfd (in-memory, no core file on disk), pid=%d", cmd.Process.Pid)
+	logf("[memexec] core: exec method: memfd, pid=%d", cmd.Process.Pid)
 	return cmd, stdout, stderr, nil
 }
 func indexHTML(here string) []byte {
@@ -1054,14 +1133,14 @@ func main() {
 			if !wsMemOnly {
 				if execDir == "" {
 					wsMemOnly = true
-					fmt.Fprintln(os.Stderr, "[launcher] no writable+executable dir found, using memfd memory exec")
+					fmt.Fprintln(os.Stderr, "[memexec] core: using memfd memory exec")
 				} else {
 					c, so, se, e := spawnFileCore(here, envList)
 					if e == nil {
 						cmd, preStdout, preStderr, started = c, so, se, true
 					} else {
 						wsMemOnly = true
-						fmt.Fprintf(os.Stderr, "[launcher] file exec failed: %s, falling back to memfd memory exec\n", e.Error())
+						fmt.Fprintf(os.Stderr, "[memexec] core: exec failed: %s, falling back to memory exec\n", e.Error())
 					}
 				}
 			}
@@ -1070,7 +1149,7 @@ func main() {
 				if e == nil {
 					cmd, preStdout, preStderr, mem, started = c, so, se, true, true
 				} else {
-					startErr = "memfd exec failed: " + e.Error()
+					startErr = "[memexec] core: exec failed: " + e.Error()
 				}
 			}
 		} else {
@@ -1126,7 +1205,7 @@ func main() {
 		}
 		code := 1
 		if err != nil {
-			tail = append(tail, "failed to exec "+binPath+": "+err.Error())
+			tail = append(tail, "[memexec] core: exec failed: "+err.Error())
 		} else {
 			childMu.Lock()
 			child = cmd
