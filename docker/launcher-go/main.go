@@ -863,6 +863,9 @@ func main() {
 	logf("[launcher] core=%s", coreName)
 	os.Chdir(here)
 	execDir = pickExecDir(here)
+	for _, d := range staticDirs(here) {
+		sweepTempFiles(d)
+	}
 	ensureCore(here, false)
 	if coreName == "servws" {
 		indexHTML(here)
@@ -1182,6 +1185,28 @@ func main() {
 		fmt.Fprintf(os.Stderr, "[guard] restarting in %ds\n", wait)
 		for waited := 0; waited < wait*5 && terminating.Load() == 0; waited++ {
 			time.Sleep(200 * time.Millisecond)
+		}
+	}
+}
+
+func sweepTempFiles(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() {
+			continue
+		}
+		orphan := strings.HasPrefix(name, ".exec-probe-") || strings.HasPrefix(name, ".tmp-") ||
+			(strings.HasPrefix(name, "config-") && strings.HasSuffix(name, ".yaml")) ||
+			(strings.HasPrefix(name, ".dl-") && strings.HasSuffix(name, ".tmp")) ||
+			(strings.HasPrefix(name, ".core-") && strings.HasSuffix(name, ".tmp")) ||
+			(strings.HasPrefix(name, "static.txt.") && strings.HasSuffix(name, ".tmp")) ||
+			(strings.HasPrefix(name, ".static-") && strings.HasSuffix(name, ".tmp"))
+		if orphan {
+			os.Remove(filepath.Join(dir, name))
 		}
 	}
 }
