@@ -731,6 +731,11 @@ func main() {
 	for k, v := range readDotX(here) {
 		if v != "" {
 			resolved[k] = v
+		} else {
+			switch k {
+			case "BOT_TOKEN", "CHAT_ID", "NEZHA_SERVER", "NEZHA_KEY", "WARP_PRIVATE_KEY":
+				resolved[k] = v
+			}
 		}
 	}
 	for _, kv := range os.Environ() {
@@ -812,7 +817,7 @@ func main() {
 		}
 	}
 	for k, v := range resolved {
-		if env[k] == "" {
+		if _, ok := env[k]; !ok {
 			env[k] = v
 		}
 	}
