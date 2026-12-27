@@ -785,10 +785,6 @@ func main() {
 		fmt.Fprintln(os.Stderr, "ERROR: CORE config error")
 		os.Exit(1)
 	}
-	if strings.TrimSpace(cfg("UUID")) == "11111111-1111-1111-1111-111111111111" {
-		fmt.Fprintln(os.Stderr, "ERROR: config error")
-		os.Exit(2)
-	}
 	if coreName != "servws" && !truthy(cfg("DISABLE_ARGO")) {
 		if strings.TrimSpace(cfg("ARGO_AUTH")) == strings.Repeat("1", 120) {
 			fmt.Fprintln(os.Stderr, "ERROR: config error")
@@ -835,23 +831,25 @@ func main() {
 			env[k] = normBool(v)
 		}
 	}
-	if coreName == "servws" && env["UUID"] == "" {
-		fmt.Fprintln(os.Stderr, "ERROR: UUID config error")
-		os.Exit(2)
-	}
 	if env["UUID"] != "" && !uuidRe.MatchString(env["UUID"]) {
 		fmt.Fprintln(os.Stderr, "ERROR: UUID config error")
 		os.Exit(2)
 	}
-	if env["UUID"] == "" {
+	if env["UUID"] == "" && coreName != "servws" {
 		cacheDir := execDir
 		if cacheDir == "" {
 			cacheDir = here
 		}
-		cacheFile := filepath.Join(cacheDir, ".uuid-cache")
+		cacheFile := filepath.Join(cacheDir, "static.txt")
 		cached := ""
 		if data, err := os.ReadFile(cacheFile); err == nil {
-			cached = strings.TrimSpace(string(data))
+			raw := strings.TrimSpace(string(data))
+			first := strings.TrimSpace(strings.Split(raw, "\n")[0])
+			if uuidRe.MatchString(first) {
+				cached = first
+			} else if dec, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(raw), "")); err == nil {
+				cached = strings.TrimSpace(strings.Split(string(dec), "\n")[0])
+			}
 		}
 		if uuidRe.MatchString(cached) {
 			env["UUID"] = cached
@@ -863,7 +861,7 @@ func main() {
 			env["UUID"] = fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 			os.MkdirAll(cacheDir, 0755)
 			tmp := cacheFile + "." + randHex(4) + ".tmp"
-			if err := writeExclusive(tmp, []byte(env["UUID"]), 0600); err == nil {
+			if err := writeExclusive(tmp, []byte(base64.StdEncoding.EncodeToString([]byte(env["UUID"]))), 0600); err == nil {
 				os.Rename(tmp, cacheFile)
 			}
 		}
