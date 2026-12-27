@@ -9,7 +9,6 @@ import (
 	_ "embed"
 	"encoding/base64"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -259,6 +258,7 @@ func httpGet(u string, timeout time.Duration, limit int64) ([]byte, error) {
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, limit+1))
 }
+
 var coreVersion string
 
 func coreBases() []string {
@@ -618,91 +618,6 @@ func memfdCreate(name string) (int, error) {
 	}
 	return -1, lastErr
 }
-const memexecPyScript = `import os,subprocess,sys,json,signal
-scope=sys.argv[1]
-try:
- args=json.loads(sys.argv[2]); opt=json.loads(sys.argv[3])
- if not isinstance(args,list) or not isinstance(opt,dict): raise ValueError
-except Exception:
- args=sys.argv[2:]; opt={}
-def log(tag,msg):
- print("[memexec] %s: %s"%(scope,tag+": "+msg if msg else tag),flush=True)
-r=subprocess.run([sys.executable,"-c","print(1)"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-if r.returncode!=0:
- log("python fallback unavailable","probe failed rc="+str(r.returncode))
- raise SystemExit(1)
-env=opt.get("env") or os.environ.copy()
-def run(fd,tag):
- try:
-  argv=([opt["argv0"]] if opt.get("argv0") else (["/proc/self/fd/"+str(fd)] if opt.get("argv0_path") else ["sh"]))+args
-  p=subprocess.Popen(argv,executable="/proc/self/fd/"+str(fd),pass_fds=(fd,),env=env,cwd=opt.get("cwd") or None,start_new_session=True)
-  def fwd(sig,frm):
-   try: p.send_signal(sig)
-   except Exception: pass
-  signal.signal(signal.SIGTERM,fwd)
-  signal.signal(signal.SIGINT,fwd)
-  log("python fallback ok","via "+tag+", pid="+str(p.pid))
-  return p
- except Exception as e:
-  log("python fallback failed","via "+tag+": "+str(e))
-  return None
-p=run(3,"fd3")
-if p is not None: sys.exit(p.wait())
-fd=None
-for flags in (0x10,0):
- try:
-  fd=os.memfd_create("memexec",flags)
-  break
- except Exception: continue
-if fd is None:
- log("python fallback unavailable","memfd_create unavailable")
- raise SystemExit(1)
-try:
- os.lseek(3,0,os.SEEK_SET)
- while True:
-  b=os.read(3,65536)
-  if not b: break
-  mv=memoryview(b)
-  while mv: mv=mv[os.write(fd,mv):]
- os.lseek(fd,0,os.SEEK_SET)
-except Exception as e:
- log("python fallback failed","copy: "+str(e))
- raise SystemExit(1)
-p=run(fd,"memfd flags="+str(flags))
-if p is not None: sys.exit(p.wait())
-raise SystemExit(1)`
-
-func spawnPythonCore(here string, envList []string, f *os.File) (*exec.Cmd, io.ReadCloser, io.ReadCloser, error) {
-	var bin string
-	for _, b := range []string{"python3", "python"} {
-		if err := exec.Command(b, "-c", "print(1)").Run(); err == nil {
-			bin = b
-			break
-		}
-	}
-	if bin == "" {
-		fmt.Fprintln(os.Stderr, "[memexec] core: python fallback unavailable: no python interpreter")
-		return nil, nil, nil, errors.New("no python interpreter")
-	}
-	args := append([]string{"-c", memexecPyScript, "core"}, os.Args[1:]...)
-	cmd := exec.Command(bin, args...)
-	cmd.Env = append(append([]string{}, envList...), "_CORE_FD=3")
-	cmd.Dir = here
-	cmd.ExtraFiles = []*os.File{f}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	if err := cmd.Start(); err != nil {
-		return nil, nil, nil, err
-	}
-	return cmd, stdout, stderr, nil
-}
-
 func spawnMemoryCore(here string, envList []string) (*exec.Cmd, io.ReadCloser, io.ReadCloser, error) {
 	fd, err := memfdCreate("sh")
 	if err != nil {
@@ -734,9 +649,8 @@ func spawnMemoryCore(here string, envList []string) (*exec.Cmd, io.ReadCloser, i
 	}
 	if err := cmd.Start(); err != nil {
 		fmt.Fprintf(os.Stderr, "[memexec] core: exec failed: %v\n", err)
-		fb, so, se, ferr := spawnPythonCore(here, envList, f)
 		f.Close()
-		return fb, so, se, ferr
+		return nil, nil, nil, err
 	}
 	f.Close()
 	logf("[memexec] core: exec method: memfd, pid=%d", cmd.Process.Pid)
