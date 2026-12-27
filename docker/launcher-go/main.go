@@ -275,14 +275,66 @@ func coreBases() []string {
 	fmt.Fprintln(os.Stderr, "[launcher] version pointer unavailable, using main branch core")
 	return []string{cdn + "main/", raw + "main/"}
 }
-func recordedCoreVersion(here string) string {
-	for _, d := range []string{here, execDir} {
+func staticDirs(here string) []string {
+	dirs := []string{}
+	for _, d := range []string{execDir, filepath.Join(here, cacheName())} {
 		if d == "" {
 			continue
 		}
-		if b, err := os.ReadFile(filepath.Join(d, ".core-version-"+coreName)); err == nil {
-			if v := strings.TrimSpace(string(b)); v != "" {
-				return v
+		found := false
+		for _, x := range dirs {
+			if x == d {
+				found = true
+			}
+		}
+		if !found {
+			dirs = append(dirs, d)
+		}
+	}
+	return dirs
+}
+func readStaticLines(dir string) []string {
+	data, err := os.ReadFile(filepath.Join(dir, "static.txt"))
+	if err != nil {
+		return nil
+	}
+	raw := strings.TrimSpace(string(data))
+	first := strings.TrimSpace(strings.Split(raw, "\n")[0])
+	if uuidRe.MatchString(first) {
+		lines := strings.Split(raw, "\n")
+		for i := range lines {
+			lines[i] = strings.TrimSpace(lines[i])
+		}
+		return lines
+	}
+	dec, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(raw), ""))
+	if err != nil {
+		return nil
+	}
+	return strings.Split(string(dec), "\n")
+}
+func writeStaticLines(dir string, lines []string) error {
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	tmp := filepath.Join(dir, "static.txt."+randHex(4)+".tmp")
+	enc := base64.StdEncoding.EncodeToString([]byte(strings.Join(lines, "\n")))
+	if err := writeExclusive(tmp, []byte(enc), 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(dir, "static.txt"))
+}
+func recordedCoreVersion(here string) string {
+	for _, d := range staticDirs(here) {
+		lines := readStaticLines(d)
+		if lines == nil {
+			continue
+		}
+		for _, line := range lines[1:] {
+			if strings.HasPrefix(line, "core-version=") {
+				if v := strings.TrimSpace(line[13:]); v != "" {
+					return v
+				}
 			}
 		}
 	}
@@ -292,11 +344,19 @@ func recordCoreVersion(here, ver string) {
 	if ver == "" {
 		return
 	}
-	for _, d := range []string{here, execDir} {
-		if d == "" {
-			continue
+	for _, d := range staticDirs(here) {
+		lines := readStaticLines(d)
+		if lines == nil {
+			lines = []string{""}
 		}
-		if os.WriteFile(filepath.Join(d, ".core-version-"+coreName), []byte(ver+"\n"), 0644) == nil {
+		kept := []string{}
+		for i, l := range lines {
+			if i == 0 || !strings.HasPrefix(l, "core-version=") {
+				kept = append(kept, l)
+			}
+		}
+		kept = append(kept, "core-version="+ver)
+		if writeStaticLines(d, kept) == nil {
 			return
 		}
 	}
@@ -864,11 +924,12 @@ func main() {
 			b[6] = (b[6] & 0x0f) | 0x40
 			b[8] = (b[8] & 0x3f) | 0x80
 			env["UUID"] = fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
-			os.MkdirAll(cacheDir, 0755)
-			tmp := cacheFile + "." + randHex(4) + ".tmp"
-			if err := writeExclusive(tmp, []byte(base64.StdEncoding.EncodeToString([]byte(env["UUID"]))), 0600); err == nil {
-				os.Rename(tmp, cacheFile)
+			lines := readStaticLines(cacheDir)
+			if lines == nil {
+				lines = []string{""}
 			}
+			lines[0] = env["UUID"]
+			writeStaticLines(cacheDir, lines)
 		}
 	}
 	env["CACHE_DIR"] = cacheName()
