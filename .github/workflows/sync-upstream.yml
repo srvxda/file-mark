@@ -1,0 +1,76 @@
+name: Sync upstream
+
+on:
+  schedule:
+    # Daily 18:23 UTC (02:23 Asia/Shanghai)
+    - cron: "23 18 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository != 'srvxda/file-mark'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Force-sync main and tags from upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          upstream="https://github.com/srvxda/file-mark.git"
+          origin="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+
+          git init -q -b main .
+          git remote add upstream "$upstream"
+          git remote add origin "$origin"
+
+          git fetch -q --no-tags origin '+refs/heads/main:refs/remotes/origin/main' '+refs/tags/*:refs/origin-tags/*'
+          git fetch -q --no-tags upstream '+refs/heads/main:refs/remotes/upstream/main' '+refs/tags/*:refs/upstream-tags/*'
+
+          old_main="$(git rev-parse refs/remotes/origin/main)"
+          new_main="$(git rev-parse refs/remotes/upstream/main)"
+          old_version="$(git show refs/remotes/origin/main:core/version.txt 2>/dev/null | tr -d '[:space:]' || true)"
+          new_version="$(git show refs/remotes/upstream/main:core/version.txt 2>/dev/null | tr -d '[:space:]' || true)"
+
+          if [ "$old_main" != "$new_main" ]; then
+            git push -q --force origin "${new_main}:refs/heads/main"
+            echo "main: $old_main -> $new_main (force-synced)"
+          else
+            echo "main: already up to date ($new_main)"
+          fi
+
+          declare -A origin_tags=()
+          while read -r ref oid; do
+            [ -n "$ref" ] || continue
+            origin_tags["${ref#refs/origin-tags/}"]="$oid"
+          done < <(git for-each-ref --format='%(refname) %(objectname)' refs/origin-tags)
+
+          tag_refspecs=()
+          while read -r ref oid; do
+            [ -n "$ref" ] || continue
+            tag="${ref#refs/upstream-tags/}"
+            if [ "${origin_tags[$tag]:-}" != "$oid" ]; then
+              tag_refspecs+=("${ref}:refs/tags/${tag}")
+            fi
+          done < <(git for-each-ref --format='%(refname) %(objectname)' refs/upstream-tags)
+
+          if [ "${#tag_refspecs[@]}" -gt 0 ]; then
+            git push -q --force origin "${tag_refspecs[@]}"
+            echo "tags: ${#tag_refspecs[@]} tag(s) synced from upstream"
+          else
+            echo "tags: already up to date"
+          fi
+
+          if [ "$old_version" != "$new_version" ] && printf '%s' "$new_version" | grep -Eq '^v[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
+            echo "version: ${old_version:-none} -> $new_version, dispatching Docker workflow"
+            gh workflow run docker.yml --repo "$GITHUB_REPOSITORY" --ref main -f version="$new_version"
+          else
+            echo "version: ${new_version:-unknown} (unchanged), Docker workflow not dispatched"
+          fi
