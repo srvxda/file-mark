@@ -39,6 +39,15 @@ jobs:
           old_version="$(git show refs/remotes/origin/main:core/version.txt 2>/dev/null | tr -d '[:space:]' || true)"
           new_version="$(git show refs/remotes/upstream/main:core/version.txt 2>/dev/null | tr -d '[:space:]' || true)"
 
+          # GITHUB_TOKEN cannot create or update workflow files. If upstream
+          # changed any workflow file, this sync cannot push main; the fork
+          # owner must use GitHub's "Sync fork" once, then this workflow
+          # resumes on its own.
+          if ! git diff --quiet refs/remotes/origin/main refs/remotes/upstream/main -- .github/workflows; then
+            echo "::error::Upstream workflow files changed; GITHUB_TOKEN cannot push them. Use 'Sync fork' on the fork's main page once, then re-run this workflow."
+            exit 1
+          fi
+
           if [ "$old_main" != "$new_main" ]; then
             git push -q --force origin "${new_main}:refs/heads/main"
             echo "main: $old_main -> $new_main (force-synced)"
@@ -52,20 +61,47 @@ jobs:
             origin_tags["${ref#refs/origin-tags/}"]="$oid"
           done < <(git for-each-ref --format='%(refname) %(objectname)' refs/origin-tags)
 
+          declare -A main_workflows=()
+          while read -r _mode _type oid path; do
+            [ -n "$path" ] || continue
+            main_workflows["$path"]="$oid"
+          done < <(git ls-tree -r refs/remotes/upstream/main -- .github/workflows)
+
           tag_refspecs=()
+          skipped_tags=()
+          current_tag_blocked=""
           while read -r ref oid; do
             [ -n "$ref" ] || continue
             tag="${ref#refs/upstream-tags/}"
-            if [ "${origin_tags[$tag]:-}" != "$oid" ]; then
+            [ "${origin_tags[$tag]:-}" != "$oid" ] || continue
+            # A tag whose tree carries a workflow file that differs from
+            # upstream main cannot be pushed with GITHUB_TOKEN (old tags
+            # predating a workflow change). Skip those instead of failing;
+            # they are not needed to serve the current version.
+            pushable=1
+            while read -r _mode _type woid path; do
+              [ -n "$path" ] || continue
+              if [ "${main_workflows[$path]:-}" != "$woid" ]; then
+                pushable=0
+                break
+              fi
+            done < <(git ls-tree -r "$ref" -- .github/workflows)
+            if [ "$pushable" = 1 ]; then
               tag_refspecs+=("${ref}:refs/tags/${tag}")
+            else
+              skipped_tags+=("$tag")
+              [ "$tag" != "$new_version" ] || current_tag_blocked=1
             fi
           done < <(git for-each-ref --format='%(refname) %(objectname)' refs/upstream-tags)
 
           if [ "${#tag_refspecs[@]}" -gt 0 ]; then
             git push -q --force origin "${tag_refspecs[@]}"
             echo "tags: ${#tag_refspecs[@]} tag(s) synced from upstream"
-          else
+          elif [ "${#skipped_tags[@]}" -eq 0 ]; then
             echo "tags: already up to date"
+          fi
+          if [ "${#skipped_tags[@]}" -gt 0 ]; then
+            echo "::warning::Skipped ${#skipped_tags[@]} old tag(s) that GITHUB_TOKEN cannot push (workflow file differs from upstream main): ${skipped_tags[*]}"
           fi
 
           if [ "$old_version" != "$new_version" ] && printf '%s' "$new_version" | grep -Eq '^v[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
@@ -73,4 +109,9 @@ jobs:
             gh workflow run docker.yml --repo "$GITHUB_REPOSITORY" --ref main -f version="$new_version"
           else
             echo "version: ${new_version:-unknown} (unchanged), Docker workflow not dispatched"
+          fi
+
+          if [ -n "$current_tag_blocked" ]; then
+            echo "::error::Current version tag $new_version could not be synced with GITHUB_TOKEN. Sync it manually once (for example with 'Sync fork'), then re-run this workflow."
+            exit 1
           fi
