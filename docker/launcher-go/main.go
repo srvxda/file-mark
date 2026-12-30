@@ -943,12 +943,6 @@ func main() {
 		delete(env, "PORT")
 		delete(env, "SERVER_PORT")
 	}
-	delete(env, "XHTTP_PORT")
-	if coreName == "servxy" && !webEnabled {
-		env["DISABLE_XHTTP"] = "1"
-	} else {
-		delete(env, "DISABLE_XHTTP")
-	}
 	if !webEnabled && coreName != "servws" {
 		plat := ""
 		for _, k := range []string{"PORT", "SERVER_PORT"} {
